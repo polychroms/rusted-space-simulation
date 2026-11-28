@@ -1,0 +1,392 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle3D {
+    vec4 pos_mass;   // x, y, z, mass
+    vec4 vel_rho;    // vx, vy, vz, rho
+    vec4 acc_rho0;   // ax, ay, az, rho0
+    vec4 xsph_e;     // xsph_x, xsph_y, xsph_z, energy
+    vec4 stress_a;   // s_xx, s_yy, s_xy, s_xz
+    vec4 stress_b;   // s_yz, sph_pressure, plastic_strain, damage
+    vec4 thermo_det; // temp, net_pressure, det_timer, det_age
+    vec4 grav_shock; // gx, gy, gz, shock_rate
+    uvec4 meta;      // mat_id, body_id, det_state, seed
+};
+
+struct Material {
+    vec4 eos;       // rho0, c0, hugoniot_s, gamma0
+    vec4 strength;  // shear_mod, yield_strength, hardening, pressure_hardening
+    vec4 fracture;  // spall_strength, fracture_strain, melt_temp, cv
+    vec4 energetic; // detonation_vel, detonation_energy, initiation_pressure, delay_us
+    vec4 flags;     // friction, is_energetic, is_ductile, youngs_mod
+    vec4 jwl_ab;    // jwl_a, jwl_b, jwl_r1, jwl_r2
+    vec4 jc_jwl;    // jwl_omega, jc_rate_c, thermal_m, poisson_nu
+    vec4 gravity;   // grav_charge_mult, pad, pad, pad
+};
+
+struct ForceOut3D {
+    vec4 acc_drho; // ax, ay, az, drho
+    vec4 xsph_de;  // xsph_x, xsph_y, xsph_z, de
+    vec4 gv_x;     // dvx_dx, dvx_dy, dvx_dz, shock_comp
+    vec4 gv_y;     // dvy_dx, dvy_dy, dvy_dz, symp_burn_dt
+    vec4 gv_z;     // dvz_dx, dvz_dy, dvz_dz, neighbors
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticleBuf {
+    Particle3D particles[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
+    Material materials[34];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ScratchBuf {
+    ForceOut3D scratch[];
+};
+
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
+layout(push_constant) uniform PushConsts {
+#endif
+    uint num_particles;
+    uint step_index;
+    float dt;
+    float dx;
+    float h;
+    float cutoff;
+    float grid_cell_size;
+    float down_gravity;
+    vec4 grav_min_span;
+    vec4 grav_extra;
+} pc;
+
+bool is_bad3(vec3 v) {
+#ifdef WEBGPU
+    return !(abs(v.x) <= 1.0e30 && abs(v.y) <= 1.0e30 && abs(v.z) <= 1.0e30);
+#else
+    return any(isnan(v)) || any(isinf(v));
+#endif
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.num_particles) {
+        return;
+    }
+
+    Particle3D p = particles[i];
+    ForceOut3D fo = scratch[i];
+
+    uint mat_id = min(p.meta.x, 33u);
+    Material m = materials[mat_id];
+
+    vec3 acc = fo.acc_drho.xyz;
+    float drho = fo.acc_drho.w;
+    vec3 xsph = fo.xsph_de.xyz;
+    float de_dt = fo.xsph_de.w;
+    float shock_comp = fo.gv_x.w;
+    float symp_burn_dt = fo.gv_y.w;
+    float neighbors = fo.gv_z.w;
+
+    float dt = pc.dt;
+    float rho = p.vel_rho.w;
+    float rho0 = p.acc_rho0.w;
+    float energy = p.xsph_e.w;
+    float temp = p.thermo_det.x;
+    float sph_p = p.stress_b.y;
+    float eps_p = p.stress_b.z;
+    float dmg = clamp(p.stress_b.w, 0.0, 1.0);
+    uint det_state = p.meta.z;
+    float det_timer = p.thermo_det.z;
+    float det_age = p.thermo_det.w;
+    float shock_rate = 0.65 * p.grav_shock.w + 0.35 * shock_comp;
+
+    // 1. Bounded 3D Density Update
+    float rho_lim = (det_state == 2u) ? 0.14 : 0.10;
+    float delta_rho = clamp(drho * dt, -rho_lim * rho0, 0.14 * rho0);
+    float new_rho = rho + delta_rho;
+    if (det_state == 2u) {
+        if (det_age > 4.5 && neighbors <= 14.0) {
+            float target_gas = 0.08 * rho0;
+            if (new_rho > target_gas) {
+                new_rho -= (new_rho - target_gas) * min(0.18 * dt, 0.16);
+            }
+        }
+        rho = clamp(new_rho, 0.05 * rho0, 2.2 * rho0);
+    } else {
+        if (dmg > 0.45 || temp >= m.fracture.z || neighbors < 6.0) {
+            if (new_rho < rho0) {
+                float relax = min(dt / 0.30, 0.25);
+                new_rho += (rho0 - new_rho) * relax;
+            } else if (new_rho > rho0 && (neighbors < 14.0 || (dmg > 0.70 && shock_comp < 0.03))) {
+                float relax = min(dt / 0.40, 0.22);
+                new_rho += (rho0 - new_rho) * relax;
+            }
+        }
+        rho = clamp(new_rho, 0.85 * rho0, 1.72 * rho0);
+    }
+
+    // 2. Full 3D Hooke's Law + 3D Jaumann Objective Spin + J2 Johnson-Cook Viscoplastic Radial Return
+    float s_xx = p.stress_a.x;
+    float s_yy = p.stress_a.y;
+    float s_xy = p.stress_a.z;
+    float s_xz = p.stress_a.w;
+    float s_yz = p.stress_b.x;
+    float plastic_heat = 0.0;
+    float sigma_eq_eff = 0.0;
+    float theta = clamp((temp - 293.0) / max(m.fracture.z - 293.0, 50.0), 0.0, 0.999);
+    float thermal_m = max(m.jc_jwl.z, 0.5);
+    float thermal_soft = (theta > 1e-4) ? (1.0 - pow(theta, thermal_m)) : 1.0;
+
+    if (det_state == 2u || temp >= m.fracture.z) {
+        s_xx = 0.0;
+        s_yy = 0.0;
+        s_xy = 0.0;
+        s_xz = 0.0;
+        s_yz = 0.0;
+    } else {
+        vec3 gx = clamp(fo.gv_x.xyz, vec3(-4.5), vec3(4.5));
+        vec3 gy = clamp(fo.gv_y.xyz, vec3(-4.5), vec3(4.5));
+        vec3 gz = clamp(fo.gv_z.xyz, vec3(-4.5), vec3(4.5));
+
+        float eps_xx = gx.x;
+        float eps_yy = gy.y;
+        float eps_zz = gz.z;
+        float eps_xy = 0.5 * (gx.y + gy.x);
+        float eps_xz = 0.5 * (gx.z + gz.x);
+        float eps_yz = 0.5 * (gy.z + gz.y);
+
+        float w_xy = 0.5 * (gx.y - gy.x);
+        float w_xz = 0.5 * (gx.z - gz.x);
+        float w_yz = 0.5 * (gy.z - gz.y);
+
+        float div_v = eps_xx + eps_yy + eps_zz;
+        float d_xx = eps_xx - 0.3333333 * div_v;
+        float d_yy = eps_yy - 0.3333333 * div_v;
+        float d_zz = eps_zz - 0.3333333 * div_v;
+
+        float dmg_soft = 1.0 - 0.85 * dmg;
+        float g_eff = m.strength.x * dmg_soft * thermal_soft;
+
+        float ox = s_xx;
+        float oy = s_yy;
+        float oz = -(ox + oy);
+        float oxy = s_xy;
+        float oxz = s_xz;
+        float oyz = s_yz;
+
+        float r_xx = 2.0 * (w_xy * oxy + w_xz * oxz);
+        float r_yy = 2.0 * (-w_xy * oxy + w_yz * oyz);
+        float r_xy = w_xy * (oy - ox) + w_xz * oyz + w_yz * oxz;
+        float r_xz = w_xz * (oz - ox) + w_xy * oyz - w_yz * oxy;
+        float r_yz = w_yz * (oz - oy) - w_xy * oxz - w_xz * oxy;
+
+        s_xx += dt * (2.0 * g_eff * d_xx + r_xx);
+        s_yy += dt * (2.0 * g_eff * d_yy + r_yy);
+        s_xy += dt * (2.0 * g_eff * eps_xy + r_xy);
+        s_xz += dt * (2.0 * g_eff * eps_xz + r_xz);
+        s_yz += dt * (2.0 * g_eff * eps_yz + r_yz);
+
+        float s_zz = -(s_xx + s_yy);
+        float j2 = 0.5 * (s_xx * s_xx + s_yy * s_yy + s_zz * s_zz) + s_xy * s_xy + s_xz * s_xz + s_yz * s_yz;
+        float sigma_eq = sqrt(max(3.0 * j2, 0.0));
+
+        float edot_eq = sqrt(max(0.6666667 * (d_xx * d_xx + d_yy * d_yy + d_zz * d_zz + 2.0 * (eps_xy * eps_xy + eps_xz * eps_xz + eps_yz * eps_yz)), 0.0));
+        float rate_mult = 1.0 + m.jc_jwl.y * log(max(edot_eq * 1.0e6, 1.0));
+
+        float p_conf = max(sph_p, 0.0);
+        float work_h = (eps_p > 1e-6) ? pow(eps_p, 0.48) : 0.0;
+        float y_coh = m.strength.y * (1.0 + m.strength.z * work_h) * dmg_soft;
+        float y_rub = m.strength.w * p_conf * (1.0 - 0.35 * dmg);
+        float y_flow = (y_coh + y_rub) * rate_mult * thermal_soft;
+
+        if (sigma_eq > y_flow && sigma_eq > 1e-7) {
+            float sigma_eq_old = sigma_eq;
+            float scale = y_flow / sigma_eq;
+            s_xx *= scale;
+            s_yy *= scale;
+            s_xy *= scale;
+            s_xz *= scale;
+            s_yz *= scale;
+            sigma_eq = y_flow;
+            float d_eps_p = (sigma_eq_old - y_flow) / max(3.0 * max(g_eff, 0.005), 1e-5);
+            eps_p += d_eps_p;
+            plastic_heat = (0.90 * y_flow * d_eps_p) / max(rho, 0.1);
+        }
+        sigma_eq_eff = sigma_eq;
+    }
+
+    // 3. 3D Stress-Triaxiality Fracture & Spall
+    float sigma_mean = -sph_p;
+    float tau_max = sigma_eq_eff * 0.57735027;
+    float sigma_1_tens = sigma_mean + 0.6666667 * sigma_eq_eff;
+    float spall_th = max(m.fracture.x * thermal_soft, 1e-4);
+
+    if (det_state == 2u) {
+        dmg = 1.0;
+    } else if (m.flags.z > 0.5) {
+        if (sigma_mean > 0.25 * spall_th && sigma_1_tens > spall_th) {
+            float over = (sigma_1_tens - spall_th) / spall_th;
+            dmg = clamp(dmg + dt * 1.65 * over, 0.0, 1.0);
+        }
+        float k1 = max(rho0 * m.eos.y * m.eos.y, 0.05);
+        float triax = sigma_mean / max(sigma_eq_eff, max(m.strength.y, 0.005));
+        float hydro_shear = (sph_p > 0.18 && tau_max > 1.35 * m.strength.y)
+            ? clamp((sph_p - 0.18) / 0.30, 0.0, 1.0)
+            : 0.0;
+        float eps_f_jc = (sigma_mean > 0.0)
+            ? m.fracture.y * max(0.38 + 0.62 * exp(-1.3 * triax), 0.35)
+            : m.fracture.y * max(min(1.5 + 4.5 * max(sph_p, 0.0) / k1, 3.0) * (1.0 - 0.65 * hydro_shear), 0.55);
+        if (eps_p > eps_f_jc) {
+            float over_jc = (eps_p - eps_f_jc) / max(eps_f_jc, 0.05);
+            dmg = clamp(dmg + dt * (2.80 + 4.20 * hydro_shear) * over_jc, 0.0, 1.0);
+        }
+    } else {
+        if (sigma_mean > 0.15 * spall_th && sigma_1_tens > spall_th) {
+            float over = (sigma_1_tens - spall_th) / spall_th;
+            dmg = clamp(dmg + dt * 1.8 * over, 0.0, 1.0);
+        }
+        float k1 = max(rho0 * m.eos.y * m.eos.y, 0.05);
+        float eps_f_conf = m.fracture.y * (1.0 + 3.2 * max(sph_p, 0.0) / k1);
+        if (eps_p > eps_f_conf) {
+            float over_p = (eps_p - eps_f_conf) / max(eps_f_conf, 0.005);
+            dmg = clamp(dmg + dt * 1.2 * over_p, 0.0, 1.0);
+        }
+    }
+
+    // 4. Reactive Energetic Detonation State Machine
+    if (m.flags.y > 0.5) {
+        float total_comp_p = max(sph_p, 0.0) + tau_max * 0.5;
+        bool inertia_trip = (mat_id == 23u) && (pc.step_index > 6u)
+            && (dot(acc, acc) >= (0.0018 * 0.0018))
+            && (total_comp_p >= 0.00025);
+        if (det_state == 0u) {
+            if (symp_burn_dt > 0.0) {
+                det_state = 1u;
+                det_timer = (mat_id == 23u) ? max(m.energetic.w, symp_burn_dt) : symp_burn_dt;
+            } else if (total_comp_p >= m.energetic.z || inertia_trip || temp >= m.fracture.z) {
+                det_state = 1u;
+                det_timer = m.energetic.w;
+            }
+        }
+        if (det_state == 1u) {
+            if (mat_id != 23u && symp_burn_dt > 0.0 && symp_burn_dt < det_timer) {
+                det_timer = symp_burn_dt;
+            }
+            det_timer -= dt;
+            if (det_timer <= 0.0) {
+                det_state = 2u;
+                det_age = 0.0;
+                dmg = 1.0;
+                s_xx = 0.0;
+                s_yy = 0.0;
+                s_xy = 0.0;
+                s_xz = 0.0;
+                s_yz = 0.0;
+                energy += m.energetic.y;
+                temp = clamp(temp + m.energetic.y / max(m.fracture.w, 1e-7), 2600.0, 5200.0);
+            }
+        } else if (det_state == 2u) {
+            det_age += dt;
+        }
+    } else if (mat_id == 31u) {
+        if (det_state == 0u && (temp >= 1150.0 || shock_comp >= 0.045)) {
+            det_state = 1u;
+            det_age = 0.0;
+        }
+        if (det_state == 1u) {
+            float burn_dt = min(dt, max(8.0 - det_age, 0.0));
+            det_age += dt;
+            plastic_heat += (m.energetic.y / 8.0) * burn_dt;
+            if (det_age >= 8.0) {
+                det_state = 3u;
+            }
+        }
+    }
+
+    // 5. Final 3D Velocity Kick, Internal Energy & Temperature
+    vec3 pos = p.pos_mass.xyz;
+    vec3 vel = p.vel_rho.xyz;
+    if (is_bad3(acc)) {
+        acc = vec3(0.0);
+    }
+    if (is_bad3(xsph)) {
+        xsph = vec3(0.0);
+    }
+    if (is_bad3(vel)) {
+        vel = vec3(0.0);
+    }
+    float dt_safe = max(dt, 1e-4);
+    float max_dv_end = ((pc.step_index == 0u) ? 0.60 : 0.45) * pc.dx / dt_safe;
+    if (pc.step_index == 0u) {
+        vec3 dv = acc * dt;
+        float dvl = length(dv);
+        if (dvl > max_dv_end && dvl > 1e-8) {
+            dv *= max_dv_end / dvl;
+        }
+        vel += dv;
+        float vl = length(vel);
+        if (vl > 15.0) {
+            vel *= 15.0 / vl;
+        }
+        vec3 xs = xsph;
+        float xsl = length(xs);
+        if (xsl > 3.0) {
+            xs *= 3.0 / xsl;
+        }
+        vec3 dp = (vel + xs) * dt;
+        float max_dp = 0.65 * pc.dx;
+        float dpl = length(dp);
+        if (dpl > max_dp && dpl > 1e-8) {
+            dp *= max_dp / dpl;
+        }
+        if (!is_bad3(pos)) {
+            pos += dp;
+        }
+    } else {
+        vec3 dv = 0.5 * acc * dt;
+        float dvl = length(dv);
+        if (dvl > max_dv_end && dvl > 1e-8) {
+            dv *= max_dv_end / dvl;
+        }
+        vel += dv;
+        float vl = length(vel);
+        if (vl > 15.0) {
+            vel *= 15.0 / vl;
+        }
+    }
+
+    float rad_cool_e = 0.0;
+    if (det_state != 2u && neighbors < 28.0 && temp > 700.0) {
+        float t_norm = min(temp, 8000.0) * 0.001;
+        float exposure = clamp((28.0 - neighbors) * 0.22, 0.0, 6.0);
+        rad_cool_e = 1.6e-5 * exposure * (t_norm * t_norm * t_norm * t_norm) * dt;
+    }
+    if (det_state != 2u && dmg > 0.35 && temp > max(0.55 * m.fracture.z, 450.0) && temp < 0.90 * m.fracture.z && neighbors >= 16.0 && shock_comp < 0.02) {
+        dmg = max(dmg - 0.035 * dt, 0.20);
+    }
+
+    float mech_e = max(energy + de_dt * dt + plastic_heat, 0.0);
+    if (det_state == 2u && det_age > 5.0 && neighbors < 14.0) {
+        mech_e *= max(1.0 - 0.08 * dt, 0.90);
+    }
+    float mech_de = mech_e - energy;
+    energy = max(mech_e - rad_cool_e, 0.0);
+    float temp_floor = (temp >= 293.0) ? 293.0 : 50.0;
+    temp = clamp(temp + (mech_de - rad_cool_e) / max(m.fracture.w, 1e-7), temp_floor, 24000.0);
+
+    float net_p = (det_state == 2u) ? sph_p : (-sigma_mean);
+
+    p.pos_mass.xyz = pos;
+    p.vel_rho = vec4(vel, rho);
+    p.acc_rho0.xyz = acc;
+    p.xsph_e = vec4(xsph, energy);
+    p.stress_a = vec4(s_xx, s_yy, s_xy, s_xz);
+    p.stress_b = vec4(s_yz, sph_p, eps_p, dmg);
+    p.thermo_det = vec4(temp, net_p, det_timer, det_age);
+    p.grav_shock.w = shock_rate;
+    p.meta.z = det_state;
+    particles[i] = p;
+}

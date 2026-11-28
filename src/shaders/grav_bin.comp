@@ -33,10 +33,14 @@ layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
 };
 
 layout(std430, set = 0, binding = 5) buffer GravGridBuf {
-    ivec4 grav_cells[];
+    int grav_cells[];
 };
 
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
 layout(push_constant) uniform PushConsts {
+#endif
     uint num_particles;
     uint step_index;
     float dt;
@@ -76,8 +80,9 @@ void main() {
 
     int m_fp = int(round(qm_mag * 2048.0));
     if (m_fp > 0) {
-        atomicAdd(grav_cells[slot].x, m_fp);
-        atomicAdd(grav_cells[slot].y, int(round(float(m_fp) * fx)));
-        atomicAdd(grav_cells[slot].z, int(round(float(m_fp) * fy)));
+        uint b = slot * 4u;
+        atomicAdd(grav_cells[b], m_fp);
+        atomicAdd(grav_cells[b + 1u], int(round(float(m_fp) * fx)));
+        atomicAdd(grav_cells[b + 2u], int(round(float(m_fp) * fy)));
     }
 }

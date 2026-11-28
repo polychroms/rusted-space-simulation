@@ -33,10 +33,14 @@ layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
 };
 
 layout(std430, set = 0, binding = 5) readonly buffer GravGridBuf {
-    ivec4 grav_cells[];
+    int grav_cells[];
 };
 
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
 layout(push_constant) uniform PushConsts {
+#endif
     uint num_particles;
     uint step_index;
     float dt;
@@ -64,15 +68,18 @@ void main() {
 
     for (uint tile = 0u; tile < 8u; ++tile) {
         uint cid = tile * 256u + lid;
-        ivec4 raw = grav_cells[cid];
-        if (raw.x > 0) {
+        uint b = cid * 4u;
+        int rx = grav_cells[b];
+        if (rx > 0) {
+            int ry = grav_cells[b + 1u];
+            int rz = grav_cells[b + 2u];
             uint grid_idx = cid >> 1u;
             uint gx = grid_idx & 31u;
             uint gy = grid_idx >> 5u;
-            float inv_m = 1.0 / float(raw.x);
-            float cx_w = pc.grav_domain.x + (float(gx) + float(raw.y) * inv_m) * cell_sz;
-            float cy_w = pc.grav_domain.y + (float(gy) + float(raw.z) * inv_m) * cell_sz;
-            float m_signed = float(raw.x) * (1.0 / 2048.0) * (((cid & 1u) == 0u) ? 1.0 : -1.0);
+            float inv_m = 1.0 / float(rx);
+            float cx_w = pc.grav_domain.x + (float(gx) + float(ry) * inv_m) * cell_sz;
+            float cy_w = pc.grav_domain.y + (float(gy) + float(rz) * inv_m) * cell_sz;
+            float m_signed = float(rx) * (1.0 / 2048.0) * (((cid & 1u) == 0u) ? 1.0 : -1.0);
             sh_cells[lid] = vec4(cx_w, cy_w, m_signed, 0.0);
         } else {
             sh_cells[lid] = vec4(0.0);

@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Vec2;
-use rayon::prelude::*;
 
 use crate::materials::{MaterialId, MATERIALS};
+use crate::par::*;
 
 static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -288,7 +288,7 @@ impl ContinuumWorld {
         (3.0 * j2).max(0.0).sqrt() * 100.0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn debug_max_cell_count(&mut self) -> usize {
         self.rebuild_spatial_grid();
         let mut max_c = 0usize;
@@ -656,9 +656,9 @@ impl ContinuumWorld {
             const CHUNK: usize = 512;
             let src_s = &src[..n];
             let mat_ref = &self.mat[..n];
-            let (_, ((m1, d1, f1), (m2, d2, f2))) = rayon::join(
+            let (_, ((m1, d1, f1), (m2, d2, f2))) = crate::par::join(
                 || {
-                    rayon::join(
+                    crate::par::join(
                         || {
                             self.pos[..n]
                                 .par_chunks_mut(CHUNK)
@@ -706,7 +706,7 @@ impl ContinuumWorld {
                     )
                 },
                 || {
-                    rayon::join(
+                    crate::par::join(
                         || {
                             self.temp[..n]
                                 .par_chunks_mut(CHUNK)

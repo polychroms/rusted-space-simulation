@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::platform::Instant;
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, PointerButton, Pos2, Rect, Sense,

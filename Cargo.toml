@@ -1,18 +1,45 @@
 [package]
 name = "rssim"
-version = "0.10.0"
+version = "1.0.0"
 edition = "2021"
-description = "Rusted Space Simulation — Vulkan GPU Continuum Elasto-Plastic & Reactive Shock Physics Simulator"
+description = "Rusted Space Simulation — 2D & 3D Vulkan/WebGPU Continuum Elasto-Plastic & Reactive Shock Physics Simulator"
 
 [[bin]]
 name = "rssim"
 path = "src/main.rs"
 
 [dependencies]
+glam = "0.30.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ash = "0.38"
 eframe = "0.31.1"
-glam = "0.30.10"
 rayon = "1.12.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts", "web_screen_reader"] }
+wgpu = { version = "24.0.5", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "HtmlAnchorElement",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "Storage",
+    "Location",
+    "Navigator",
+    "console",
+] }
+web-time = "1.1"
+
+[build-dependencies]
+naga = { version = "24.0.0", features = ["spv-in", "wgsl-out"] }
 
 [profile.release]
 opt-level = 3

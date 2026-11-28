@@ -1379,11 +1379,12 @@ pub fn preset_to_scene(preset: ScenarioPreset) -> SceneSpec {
 }
 
 /// Build a full preset world at chosen particle spacing `dx`.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub fn build_scenario(preset: ScenarioPreset, dx: f32) -> ContinuumWorld {
     preset_to_scene(preset).build_world(dx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::blueprint::{PixelBlueprint, SymmetryMode};

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Rusted Space Simulation (rssim) — WebGPU &amp; WebGL2</title>
+  <link rel="icon" type="image/svg+xml" href="./rssim.svg" />
+  <link rel="icon" type="image/png" href="./rssim.png" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #080b12;
+      color: #e2e8f0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #rssim_canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+    }
+    #rssim_loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      background: radial-gradient(circle at 50% 35%, #111b2e 0%, #070a11 72%);
+      z-index: 20;
+    }
+    .logo {
+      width: 72px;
+      height: 72px;
+      filter: drop-shadow(0 0 24px rgba(56, 189, 248, 0.35));
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .sub {
+      font-size: 13px;
+      color: #94a3b8;
+    }
+    .pills {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #1e293b;
+      background: #0f172a;
+      color: #cbd5e1;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .pill.active {
+      border-color: #38bdf8;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.12);
+    }
+    .bar {
+      width: 240px;
+      height: 4px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar > div {
+      width: 45%;
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #34d399);
+      animation: slide 1.1s ease-in-out infinite alternate;
+    }
+    @keyframes slide {
+      from { transform: translateX(-20%); }
+      to { transform: translateX(145%); }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="rssim_canvas"></canvas>
+  <div id="rssim_loading">
+    <img class="logo" src="./rssim.svg" alt="rssim" />
+    <div class="title">Rusted Space Simulation (rssim)</div>
+    <div id="rssim_status" class="sub">Initializing WebAssembly &amp; Graphics Backend...</div>
+    <div class="bar"><div></div></div>
+    <div class="pills">
+      <a id="btn_auto" class="pill" href="?backend=auto">Auto (WebGPU → WebGL2)</a>
+      <a id="btn_wgpu" class="pill" href="?backend=webgpu">WebGPU + Compute</a>
+      <a id="btn_webgl" class="pill" href="?backend=webgl">WebGL2 Fallback</a>
+    </div>
+  </div>
+  <script type="module">
+    const params = new URLSearchParams(window.location.search);
+    const req = (params.get("backend") || "auto").toLowerCase();
+    const map = { auto: "btn_auto", webgpu: "btn_wgpu", webgl: "btn_webgl" };
+    document.getElementById(map[req] || "btn_auto")?.classList.add("active");
+
+    const statusEl = document.getElementById("rssim_status");
+    const hasGpu = typeof navigator !== "undefined" && !!navigator.gpu && window.isSecureContext;
+    if (req === "webgl") {
+      statusEl.textContent = "Loading WebGL2 WASM Runtime...";
+    } else if (hasGpu) {
+      statusEl.textContent = "WebGPU Secure Context active — loading WGSL compute + WebGPU renderer...";
+    } else if (req === "webgpu" && !window.isSecureContext) {
+      statusEl.textContent = "WebGPU needs HTTPS (Secure Context) — retrying via WebGL2 or switch to HTTPS URL";
+    } else {
+      statusEl.textContent = "WebGL2 compatible browser detected — loading WASM Runtime...";
+    }
+
+    import init from "./rssim.js";
+    init().catch((err) => {
+      statusEl.style.color = "#fb7185";
+      statusEl.textContent = "Load failed: " + (err?.message || err);
+    });
+  </script>
+</body>
+</html>

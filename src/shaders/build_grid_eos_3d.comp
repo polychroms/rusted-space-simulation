@@ -1,0 +1,179 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle3D {
+    vec4 pos_mass;   // x, y, z, mass
+    vec4 vel_rho;    // vx, vy, vz, rho
+    vec4 acc_rho0;   // ax, ay, az, rho0
+    vec4 xsph_e;     // xsph_x, xsph_y, xsph_z, energy
+    vec4 stress_a;   // s_xx, s_yy, s_xy, s_xz
+    vec4 stress_b;   // s_yz, sph_pressure, plastic_strain, damage
+    vec4 thermo_det; // temp, net_pressure, det_timer, det_age
+    vec4 grav_shock; // gx, gy, gz, shock_rate
+    uvec4 meta;      // mat_id, body_id, det_state, seed
+};
+
+struct Material {
+    vec4 eos;       // rho0, c0, hugoniot_s, gamma0
+    vec4 strength;  // shear_mod, yield_strength, hardening, pressure_hardening
+    vec4 fracture;  // spall_strength, fracture_strain, melt_temp, cv
+    vec4 energetic; // detonation_vel, detonation_energy, initiation_pressure, delay_us
+    vec4 flags;     // friction, is_energetic, is_ductile, youngs_mod
+    vec4 jwl_ab;    // jwl_a, jwl_b, jwl_r1, jwl_r2
+    vec4 jc_jwl;    // jwl_omega, jc_rate_c, thermal_m, poisson_nu
+    vec4 gravity;   // grav_charge_mult, pad, pad, pad
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticleBuf {
+    Particle3D particles[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
+    Material materials[34];
+};
+
+layout(std430, set = 0, binding = 3) buffer GridHeadBuf {
+    int grid_head[];
+};
+
+layout(std430, set = 0, binding = 4) buffer GridNextBuf {
+    int grid_next[];
+};
+
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
+layout(push_constant) uniform PushConsts {
+#endif
+    uint num_particles;
+    uint step_index;
+    float dt;
+    float dx;
+    float h;
+    float cutoff;
+    float grid_cell_size;
+    float down_gravity;
+    vec4 grav_min_span; // min_x, min_y, min_z, span
+    vec4 grav_extra;    // grav_g, pad, pad, pad
+} pc;
+
+uint hash_cell_3d(int cx, int cy, int cz) {
+    uint ux = uint(cx) * 0x9E3779B1u;
+    uint uy = uint(cy) * 0x85EBCA77u;
+    uint uz = uint(cz) * 0xC2B2AE3Du;
+    uint hv = ux ^ (uy + 0x27D4EB2Fu + (ux << 6) + (ux >> 2));
+    hv ^= uz + 0x165667B1u + (hv << 5) + (hv >> 3);
+    return hv & 131071u;
+}
+
+bool is_bad3(vec3 v) {
+#ifdef WEBGPU
+    return !(abs(v.x) <= 1.0e30 && abs(v.y) <= 1.0e30 && abs(v.z) <= 1.0e30);
+#else
+    return any(isnan(v)) || any(isinf(v));
+#endif
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.num_particles) {
+        return;
+    }
+
+    Particle3D p = particles[i];
+    vec3 pos = p.pos_mass.xyz;
+    vec3 vel = p.vel_rho.xyz;
+    if (is_bad3(vel)) {
+        vel = vec3(0.0);
+    }
+
+    if (pc.step_index > 0u) {
+        float dt_safe = max(pc.dt, 1e-4);
+        float max_dv = 0.45 * pc.dx / dt_safe;
+        vec3 dv = 0.5 * pc.dt * p.acc_rho0.xyz;
+        if (is_bad3(dv)) {
+            dv = vec3(0.0);
+        }
+        float dvl = length(dv);
+        if (dvl > max_dv && dvl > 1e-8) {
+            dv *= max_dv / dvl;
+        }
+        vel += dv;
+        float vl = length(vel);
+        if (vl > 15.0) {
+            vel *= 15.0 / vl;
+        }
+        vec3 xs = p.xsph_e.xyz;
+        if (is_bad3(xs)) {
+            xs = vec3(0.0);
+        }
+        float xsl = length(xs);
+        if (xsl > 3.0) {
+            xs *= 3.0 / xsl;
+        }
+        vec3 dp = pc.dt * (vel + xs);
+        float max_dp = 0.65 * pc.dx;
+        float dpl = length(dp);
+        if (dpl > max_dp && dpl > 1e-8) {
+            dp *= max_dp / dpl;
+        }
+        if (!is_bad3(pos)) {
+            pos += dp;
+        }
+        p.pos_mass.xyz = pos;
+        p.vel_rho.xyz = vel;
+    }
+
+    int cx = int(floor(pos.x / pc.grid_cell_size));
+    int cy = int(floor(pos.y / pc.grid_cell_size));
+    int cz = int(floor(pos.z / pc.grid_cell_size));
+    uint bucket = hash_cell_3d(cx, cy, cz);
+    grid_next[i] = atomicExchange(grid_head[bucket], int(i));
+
+    uint mat_id = min(p.meta.x, 33u);
+    Material m = materials[mat_id];
+    float rho = p.vel_rho.w;
+    float rho0 = max(p.acc_rho0.w, 1e-4);
+    float e = p.xsph_e.w;
+    float temp = p.thermo_det.x;
+    uint det_state = p.meta.z;
+
+    float sph_p = 0.0;
+    if (det_state == 2u) {
+        float v_rel = clamp(rho0 / max(rho, 1e-4), 0.52, 16.0);
+        float a = m.jwl_ab.x;
+        float b = m.jwl_ab.y;
+        float r1 = max(m.jwl_ab.z, 0.5);
+        float r2 = max(m.jwl_ab.w, 0.2);
+        float omega = m.jc_jwl.x;
+        float p_jwl = a * (1.0 - omega / (r1 * v_rel)) * exp(-r1 * v_rel)
+                    + b * (1.0 - omega / (r2 * v_rel)) * exp(-r2 * v_rel)
+                    + omega * rho * e;
+        sph_p = clamp(p_jwl, 0.0, 1.80);
+    } else {
+        float mu = clamp(rho / rho0 - 1.0, -0.16, 0.72);
+        float k1 = rho0 * m.eos.y * m.eos.y;
+        float p_cold;
+        if (mu >= 0.0) {
+            float s = m.eos.z;
+            float k2 = k1 * (2.0 * s - 1.0);
+            float k3 = k1 * s * (3.0 * s - 1.0);
+            p_cold = k1 * mu + k2 * mu * mu + k3 * mu * mu * mu;
+        } else {
+            p_cold = k1 * mu;
+        }
+        float e_vap = max(12.0 * m.fracture.w * max(m.fracture.z - 300.0, 200.0), 0.05);
+        float gamma_eff = 0.45 + (m.eos.w - 0.45) / (1.0 + max(e, 0.0) / e_vap);
+        float vapor_frac = clamp((e - 0.45 * e_vap) / (0.55 * e_vap), 0.0, 1.0);
+        float cond_expand_gate = (rho >= rho0) ? 1.0 : clamp((rho / rho0 - 0.92) / 0.08, 0.0, 1.0);
+        float p_th = gamma_eff * min(rho, rho0) * e * mix(cond_expand_gate, 1.0, vapor_frac);
+        float dmg = clamp(p.stress_b.w, 0.0, 1.0);
+        float melt_soft = clamp((temp - 300.0) / max(m.fracture.z - 300.0, 50.0), 0.0, 1.0);
+        float min_tens = -m.fracture.x * (1.0 - dmg) * (1.0 - melt_soft);
+        sph_p = clamp(p_cold + p_th, min_tens, 8.00);
+    }
+
+    p.stress_b.y = sph_p;
+    particles[i] = p;
+}

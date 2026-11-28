@@ -1,15 +1,13 @@
-use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2,
 };
 use glam::Vec2;
 
-use crate::blueprint::blueprint_storage_dir;
 use crate::materials::MaterialId;
 use crate::physics::{ContinuumWorld, WorldSnapshot};
+use crate::platform::{export_binary_asset, SystemTime, UNIX_EPOCH};
 use crate::render::{Camera2D, VisMode};
 
 // ============================================================================
@@ -875,16 +873,14 @@ pub fn export_viewport_png(
     if width == 0 || height == 0 || pixels.len() < width * height {
         return Err("Viewport buffer is empty".to_string());
     }
-    let dir = blueprint_storage_dir("captures");
     let safe: String = prefix
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .take(24)
         .collect();
-    let path = dir.join(format!("{}_{}.png", safe.trim_matches('_'), unix_stamp()));
+    let file_name = format!("{}_{}.png", safe.trim_matches('_'), unix_stamp());
     let bytes = encode_rgb_png(width, height, pixels);
-    fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path)
+    export_binary_asset("captures", &file_name, "image/png", &bytes)
 }
 
 pub fn export_telemetry_csv(
@@ -892,13 +888,12 @@ pub fn export_telemetry_csv(
     world: &ContinuumWorld,
     gauges: &GaugeBank,
 ) -> Result<PathBuf, String> {
-    let dir = blueprint_storage_dir("exports");
     let safe: String = prefix
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .take(24)
         .collect();
-    let path = dir.join(format!("{}_{}.csv", safe.trim_matches('_'), unix_stamp()));
+    let file_name = format!("{}_{}.csv", safe.trim_matches('_'), unix_stamp());
 
     let mut csv = String::with_capacity(8192);
     csv.push_str("# Rusted Space Simulation (rssim) — Continuum Hydrocode Telemetry Export\n");
@@ -933,8 +928,7 @@ pub fn export_telemetry_csv(
         }
     }
 
-    fs::write(&path, csv).map_err(|e| e.to_string())?;
-    Ok(path)
+    export_binary_asset("exports", &file_name, "text/csv", csv.as_bytes())
 }
 
 #[derive(Clone, Debug)]
@@ -1158,16 +1152,14 @@ pub fn export_animated_gif(
     if frames.is_empty() {
         return Err("No frames recorded for GIF export".to_string());
     }
-    let dir = blueprint_storage_dir("captures");
     let safe: String = prefix
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .take(24)
         .collect();
-    let path = dir.join(format!("{}_{}.gif", safe.trim_matches('_'), unix_stamp()));
+    let file_name = format!("{}_{}.gif", safe.trim_matches('_'), unix_stamp());
     let bytes = encode_animated_gif(frames, delay_cs);
-    fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path)
+    export_binary_asset("captures", &file_name, "image/gif", &bytes)
 }
 
 #[derive(Clone, Debug, Default)]

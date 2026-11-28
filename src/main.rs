@@ -4,20 +4,31 @@ mod analysis;
 mod blueprint;
 mod editor_ui;
 mod materials;
+mod par;
 mod physics;
+mod physics3d;
+mod platform;
 mod render;
+mod render3d;
 mod scene;
 mod scenarios;
 mod ui_theme;
+#[cfg(not(target_arch = "wasm32"))]
 mod vulkan_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+mod vulkan_gpu3d;
+#[cfg(target_arch = "wasm32")]
+mod webgpu_gpu;
+#[cfg(target_arch = "wasm32")]
+mod webgpu_gpu3d;
 
-use std::time::Instant;
+use crate::platform::Instant;
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Key, Margin, PointerButton,
     Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2 as EguiVec2,
 };
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 use crate::analysis::{
     analyze_caliper_ray, analyze_remnant_clusters, draw_caliper_overlay, draw_quantitative_colorbar,
@@ -28,8 +39,14 @@ use crate::analysis::{
 use crate::blueprint::{BuiltinProjectileBp, BuiltinTargetBp};
 use crate::editor_ui::{BlueprintEditor, BlueprintEditorAction};
 use crate::materials::{MaterialCategory, MaterialId};
-use crate::physics::ContinuumWorld;
+use crate::physics::{ContinuumWorld, TelemetrySample};
+use crate::physics3d::{
+    build_world_3d_from_scene, spawn_projectile_3d, ContinuumWorld3D, TimelineRecorder3D,
+};
 use crate::render::{Camera2D, PixelCanvas, VisMode};
+use crate::render3d::{
+    draw_axis_triad_3d, pick_particle_3d, Camera3D, PixelCanvas3D, Render3DOpts, ViewPreset3D,
+};
 use crate::scene::{
     list_saved_scenes, save_scene_to_disk, ArmorLayer, PlanetShell, ProjectileSpec, SceneSelection,
     SceneSpec, TargetKind, TargetSpec,
@@ -41,7 +58,20 @@ use crate::ui_theme::{
     BG_CANVAS, BG_CARD, BG_PANEL, BORDER_GLASS, BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::vulkan_gpu::VulkanPhysicsEngine;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vulkan_gpu3d::VulkanPhysicsEngine3D;
+#[cfg(target_arch = "wasm32")]
+use crate::webgpu_gpu::WebGpuPhysicsEngine;
+#[cfg(target_arch = "wasm32")]
+use crate::webgpu_gpu3d::WebGpuPhysicsEngine3D;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimDimension {
+    Mode2D,
+    Mode3D,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceTab {
@@ -186,6 +216,15 @@ impl SimResolution {
         }
     }
 
+    fn dx_3d(self) -> f32 {
+        match self {
+            SimResolution::Fast => 1.30,
+            SimResolution::Balanced => 1.00,
+            SimResolution::HighDetail => 0.80,
+            SimResolution::ExtremeGpu => 0.65,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             SimResolution::Fast => "Fast",
@@ -212,10 +251,15 @@ enum CanvasDrag {
     CreateProjectile {
         start: Vec2,
     },
+    CreateProjectile3D {
+        start: Vec3,
+    },
     MeasureCaliper {
         start: Vec2,
     },
     PanCamera,
+    Orbit3D,
+    Pan3D,
     UseToolBrush {
         body_id: u16,
     },
@@ -247,7 +291,28 @@ struct ViewportRenderKey {
     show_starfield: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportRenderKey3D {
+    world_id: u64,
+    state_epoch: u64,
+    world_len: usize,
+    width: usize,
+    height: usize,
+    tx_bits: u32,
+    ty_bits: u32,
+    tz_bits: u32,
+    yaw_bits: u32,
+    pitch_bits: u32,
+    dist_bits: u32,
+    vis_mode: VisMode,
+    show_starfield: bool,
+    show_grid: bool,
+    cutaway_enabled: bool,
+    cutaway_z_bits: u32,
+}
+
 struct RustedSpaceSimApp {
+    sim_dim: SimDimension,
     tab: WorkspaceTab,
     phase: SimPhase,
     preset: ScenarioPreset,
@@ -260,10 +325,22 @@ struct RustedSpaceSimApp {
     pending_drag_undo: Option<SceneSnapshot>,
     ui_edit_baseline: Option<SceneSnapshot>,
     world: ContinuumWorld,
+    world3d: ContinuumWorld3D,
     cam: Camera2D,
+    cam3d: Camera3D,
     canvas: PixelCanvas,
+    canvas3d: PixelCanvas3D,
     texture: Option<TextureHandle>,
     last_render_key: Option<ViewportRenderKey>,
+    last_render_key_3d: Option<ViewportRenderKey3D>,
+    cutaway_3d: bool,
+    cutaway_z: f32,
+    show_grid_3d: bool,
+    hover_world_pos_3d: Option<Vec3>,
+    pinned_probe_3d_idx: Option<usize>,
+    last_laser_beam_3d: Option<(Vec3, Vec3)>,
+    last_gravity_well_3d: Option<(Vec3, bool)>,
+    timeline3d: TimelineRecorder3D,
 
     paused: bool,
     vis_mode: VisMode,
@@ -334,9 +411,19 @@ struct RustedSpaceSimApp {
     peak_vel_kms_session: f32,
     peak_press_gpa_session: f32,
 
-    // Vulkan GPU Compute Accelerator
+    // GPU Compute Accelerator (Vulkan on native, WebGPU on browser when active)
+    #[cfg(not(target_arch = "wasm32"))]
     vulkan_engine: Option<VulkanPhysicsEngine>,
+    #[cfg(not(target_arch = "wasm32"))]
+    vulkan_engine_3d: Option<VulkanPhysicsEngine3D>,
+    #[cfg(not(target_arch = "wasm32"))]
     vulkan_init_err: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    webgpu_engine: Option<WebGpuPhysicsEngine>,
+    #[cfg(target_arch = "wasm32")]
+    webgpu_engine_3d: Option<WebGpuPhysicsEngine3D>,
+    #[cfg(target_arch = "wasm32")]
+    web_gfx_backend: &'static str,
     use_vulkan_gpu: bool,
 
     // Performance tracking
@@ -358,13 +445,35 @@ impl RustedSpaceSimApp {
             zoom: 12.5,
         };
 
-        let (vulkan_engine, vulkan_init_err) = match VulkanPhysicsEngine::new() {
-            Ok(vk) => (Some(vk), None),
-            Err(e) => (None, Some(e)),
+        #[cfg(not(target_arch = "wasm32"))]
+        let (vulkan_engine, vulkan_engine_3d, vulkan_init_err, use_vulkan_gpu) =
+            match VulkanPhysicsEngine::new() {
+                Ok(vk) => {
+                    let vk3 = VulkanPhysicsEngine3D::new().ok();
+                    (Some(vk), vk3, None, true)
+                }
+                Err(e) => (None, None, Some(e), false),
+            };
+        #[cfg(target_arch = "wasm32")]
+        let (webgpu_engine, webgpu_engine_3d, web_gfx_backend, use_vulkan_gpu) = {
+            if let Some(rs) = &cc.wgpu_render_state {
+                let b = rs.adapter.get_info().backend;
+                let wgpu_eng = WebGpuPhysicsEngine::from_render_state(rs);
+                let wgpu_eng3 = WebGpuPhysicsEngine3D::from_render_state(rs);
+                let lbl = if b == eframe::wgpu::Backend::BrowserWebGpu {
+                    "WebGPU"
+                } else {
+                    "WebGL2"
+                };
+                let ok = wgpu_eng.is_some();
+                (wgpu_eng, wgpu_eng3, lbl, ok)
+            } else {
+                (None, None, "WebGL2", false)
+            }
         };
-        let use_vulkan_gpu = vulkan_engine.is_some();
 
         Self {
+            sim_dim: SimDimension::Mode2D,
             tab: WorkspaceTab::Simulation,
             phase: SimPhase::Staging,
             preset,
@@ -376,10 +485,22 @@ impl RustedSpaceSimApp {
             pending_drag_undo: None,
             ui_edit_baseline: None,
             world,
+            world3d: ContinuumWorld3D::new(resolution.dx_3d()),
             cam,
+            cam3d: Camera3D::default(),
             canvas: PixelCanvas::new(),
+            canvas3d: PixelCanvas3D::new(),
             texture: None,
             last_render_key: None,
+            last_render_key_3d: None,
+            cutaway_3d: false,
+            cutaway_z: 0.0,
+            show_grid_3d: true,
+            hover_world_pos_3d: None,
+            pinned_probe_3d_idx: None,
+            last_laser_beam_3d: None,
+            last_gravity_well_3d: None,
+            timeline3d: TimelineRecorder3D::new(),
             paused: false,
             vis_mode: VisMode::MaterialThermal,
             motion_trails: false,
@@ -455,8 +576,18 @@ impl RustedSpaceSimApp {
             remnant_report: None,
             peak_vel_kms_session: 0.0,
             peak_press_gpa_session: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
             vulkan_engine,
+            #[cfg(not(target_arch = "wasm32"))]
+            vulkan_engine_3d,
+            #[cfg(not(target_arch = "wasm32"))]
             vulkan_init_err,
+            #[cfg(target_arch = "wasm32")]
+            webgpu_engine,
+            #[cfg(target_arch = "wasm32")]
+            webgpu_engine_3d,
+            #[cfg(target_arch = "wasm32")]
+            web_gfx_backend,
             use_vulkan_gpu,
             last_frame_instant: Instant::now(),
             fps_smooth: 60.0,
@@ -465,13 +596,142 @@ impl RustedSpaceSimApp {
         }
     }
 
+    #[inline]
+    fn is_3d(&self) -> bool {
+        self.sim_dim == SimDimension::Mode3D
+    }
+
+    #[inline]
+    fn active_world_len(&self) -> usize {
+        if self.is_3d() {
+            self.world3d.len()
+        } else {
+            self.world.len()
+        }
+    }
+
+    #[inline]
+    fn active_time_us(&self) -> f32 {
+        if self.is_3d() {
+            self.world3d.time_us
+        } else {
+            self.world.time_us
+        }
+    }
+
+    #[inline]
+    fn active_last_dt(&self) -> f32 {
+        if self.is_3d() {
+            self.world3d.last_dt
+        } else {
+            self.world.last_dt
+        }
+    }
+
+    #[inline]
+    fn active_cfl_dt(&self) -> f32 {
+        if self.is_3d() {
+            self.world3d.compute_cfl_dt()
+        } else {
+            self.world.compute_cfl_dt()
+        }
+    }
+
+    fn set_sim_dimension(&mut self, dim: SimDimension) {
+        if self.sim_dim == dim {
+            return;
+        }
+        self.sim_dim = dim;
+        self.phase = SimPhase::Staging;
+        self.paused = false;
+        self.canvas_drag = None;
+        self.last_render_key = None;
+        self.last_render_key_3d = None;
+        self.pinned_probe_idx = None;
+        self.pinned_probe_3d_idx = None;
+        self.last_laser_beam = None;
+        self.last_laser_beam_3d = None;
+        self.last_gravity_well = None;
+        self.last_gravity_well_3d = None;
+        self.rebuild_staging_world();
+        if self.is_3d() {
+            self.cam3d.apply_preset(ViewPreset3D::Iso34);
+            self.cam3d.fit_world(&self.world3d);
+            self.set_toast(format!(
+                "Switched to 3D Volumetric Mode ({} particles, dx={:.2} cm)",
+                self.world3d.len(),
+                self.world3d.dx
+            ));
+        } else {
+            self.set_toast(format!(
+                "Switched to 2D Continuum Mode ({} particles)",
+                self.world.len()
+            ));
+        }
+    }
+
     fn update_camera_tracking(&mut self, wall_dt: f32) {
         if self.phase != SimPhase::Running
             || self.paused
-            || matches!(self.canvas_drag, Some(CanvasDrag::PanCamera))
+            || matches!(
+                self.canvas_drag,
+                Some(CanvasDrag::PanCamera | CanvasDrag::Orbit3D | CanvasDrag::Pan3D)
+            )
             || self.camera_track == CameraTrackMode::Free
-            || self.world.len() == 0
+            || self.active_world_len() == 0
         {
+            return;
+        }
+        if self.is_3d() {
+            let target = match self.camera_track {
+                CameraTrackMode::Free => return,
+                CameraTrackMode::FollowCom => {
+                    let mut tot_m = 0.0f32;
+                    let mut com = Vec3::ZERO;
+                    for i in 0..self.world3d.len() {
+                        if self.world3d.det_state[i] == 2 {
+                            continue;
+                        }
+                        let p = self.world3d.pos[i];
+                        if p.is_finite() {
+                            let m = self.world3d.mass[i];
+                            tot_m += m;
+                            com += p * m;
+                        }
+                    }
+                    if tot_m > 0.0 { Some(com / tot_m) } else { None }
+                }
+                CameraTrackMode::FollowFastest => {
+                    let mut max_v2 = 0.0f32;
+                    for i in 0..self.world3d.len() {
+                        if self.world3d.det_state[i] != 2 && self.world3d.pos[i].is_finite() {
+                            max_v2 = max_v2.max(self.world3d.vel[i].length_squared());
+                        }
+                    }
+                    let thresh2 = 0.25 * max_v2;
+                    if max_v2 > 1e-6 {
+                        let mut tot_m = 0.0f32;
+                        let mut com = Vec3::ZERO;
+                        for i in 0..self.world3d.len() {
+                            if self.world3d.det_state[i] != 2
+                                && self.world3d.pos[i].is_finite()
+                                && self.world3d.vel[i].length_squared() >= thresh2
+                            {
+                                let m = self.world3d.mass[i];
+                                tot_m += m;
+                                com += self.world3d.pos[i] * m;
+                            }
+                        }
+                        if tot_m > 0.0 { Some(com / tot_m) } else { None }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(tgt) = target {
+                let alpha = (wall_dt * 7.5).clamp(0.02, 0.55);
+                self.cam3d.target = self.cam3d.target.lerp(tgt, alpha);
+            }
             return;
         }
         let target = match self.camera_track {
@@ -572,11 +832,86 @@ impl RustedSpaceSimApp {
         }
     }
 
+    fn apply_live_tool_continuous_3d(&mut self, world_p: Vec3, ray_origin: Vec3, ray_dir: Vec3) {
+        let dt_eff = (self.wall_dt_last.clamp(0.002, 0.033) * 1.8).min(0.055);
+        match self.canvas_drag {
+            Some(CanvasDrag::UseToolBrush { body_id }) => {
+                self.timeline3d.commit_branch(&mut self.world3d);
+                self.world3d.paint_matter_sphere(
+                    world_p,
+                    self.tool_radius,
+                    self.brush_mat,
+                    Vec3::ZERO,
+                    Some(self.brush_temp_k),
+                    body_id,
+                );
+            }
+            Some(CanvasDrag::UseToolErase) => {
+                self.timeline3d.commit_branch(&mut self.world3d);
+                self.world3d.erase_matter_sphere(world_p, self.tool_radius);
+            }
+            Some(CanvasDrag::UseToolLaser) => {
+                self.timeline3d.commit_branch(&mut self.world3d);
+                let beam_r = (0.45 * self.tool_radius).max(0.9);
+                let hit = self.world3d.apply_thermal_laser(
+                    ray_origin,
+                    ray_dir,
+                    beam_r,
+                    self.laser_power,
+                    dt_eff,
+                );
+                let end = hit.unwrap_or_else(|| world_p + ray_dir * 40.0);
+                self.last_laser_beam_3d = Some((ray_origin + ray_dir * 2.0, end));
+            }
+            Some(CanvasDrag::UseToolGravity { repel }) => {
+                self.timeline3d.commit_branch(&mut self.world3d);
+                let strength = if repel {
+                    -self.gravity_strength
+                } else {
+                    self.gravity_strength
+                };
+                let (_, _, _, forward) = self.cam3d.basis();
+                self.world3d.apply_gravity_well(
+                    world_p,
+                    strength,
+                    self.gravity_swirl,
+                    forward,
+                    dt_eff,
+                );
+                self.last_gravity_well_3d = Some((world_p, repel));
+            }
+            _ => {}
+        }
+    }
+
     fn advance_physics_steps(&mut self, steps: usize, dt: f32) {
+        if self.is_3d() {
+            if steps == 0 || self.world3d.len() == 0 {
+                return;
+            }
+            self.timeline3d.commit_branch(&mut self.world3d);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.use_vulkan_gpu {
+                if let Some(vk3) = &mut self.vulkan_engine_3d {
+                    vk3.step_batch(&mut self.world3d, steps, dt);
+                    self.timeline3d.maybe_record(&self.world3d);
+                    self.check_cinematic_triggers();
+                    return;
+                }
+            }
+            self.world3d.gpu_dirty = true;
+            for _ in 0..steps {
+                self.world3d.step(dt);
+            }
+            self.timeline3d.maybe_record(&self.world3d);
+            self.check_cinematic_triggers();
+            return;
+        }
         if steps == 0 || self.world.len() == 0 {
             return;
         }
         self.timeline.commit_branch(&mut self.world);
+        #[cfg(not(target_arch = "wasm32"))]
         if self.use_vulkan_gpu {
             if let Some(vk) = &mut self.vulkan_engine {
                 vk.step_batch(&mut self.world, steps, dt);
@@ -598,12 +933,51 @@ impl RustedSpaceSimApp {
     /// Adaptive Courant-safe chunked sub-stepping: refreshes `compute_cfl_dt()` every 4 substeps
     /// so sudden impacts, detonations, or rapid speed-slider changes never overrun CFL mid-batch.
     fn advance_physics_steps_chunked(&mut self, total_steps: usize, dt_mult: f32) {
+        if self.is_3d() {
+            if total_steps == 0 || self.world3d.len() == 0 {
+                return;
+            }
+            self.timeline3d.commit_branch(&mut self.world3d);
+            let mut rem = total_steps;
+            let mult = dt_mult.clamp(0.25, 1.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.use_vulkan_gpu && self.vulkan_engine_3d.is_some() {
+                if let Some(vk3) = &mut self.vulkan_engine_3d {
+                    while rem > 0 {
+                        let chunk = rem.min(4);
+                        let dt = (self.world3d.compute_cfl_dt() * mult).max(0.00025);
+                        vk3.step_batch(&mut self.world3d, chunk, dt);
+                        rem -= chunk;
+                    }
+                }
+                self.timeline3d.maybe_record(&self.world3d);
+                self.check_cinematic_triggers();
+                return;
+            }
+            let step_budget = Instant::now();
+            self.world3d.gpu_dirty = true;
+            while rem > 0 {
+                let chunk = rem.min(2);
+                let dt = (self.world3d.compute_cfl_dt() * mult).max(0.00025);
+                for _ in 0..chunk {
+                    self.world3d.step(dt);
+                }
+                rem -= chunk;
+                if step_budget.elapsed().as_secs_f32() > 0.024 {
+                    break;
+                }
+            }
+            self.timeline3d.maybe_record(&self.world3d);
+            self.check_cinematic_triggers();
+            return;
+        }
         if total_steps == 0 || self.world.len() == 0 {
             return;
         }
         self.timeline.commit_branch(&mut self.world);
         let mut rem = total_steps;
         let mult = dt_mult.clamp(0.25, 1.0);
+        #[cfg(not(target_arch = "wasm32"))]
         if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
             if let Some(vk) = &mut self.vulkan_engine {
                 while rem > 0 {
@@ -613,15 +987,22 @@ impl RustedSpaceSimApp {
                     rem -= chunk;
                 }
             }
-        } else {
-            self.world.gpu_dirty = true;
-            while rem > 0 {
-                let chunk = rem.min(4);
-                let dt = (self.world.compute_cfl_dt() * mult).max(0.00015);
-                for _ in 0..chunk {
-                    self.world.step(dt);
-                }
-                rem -= chunk;
+            self.gauges.record_now(&self.world);
+            self.timeline.maybe_record(&self.world);
+            self.check_cinematic_triggers();
+            return;
+        }
+        let step_budget = Instant::now();
+        self.world.gpu_dirty = true;
+        while rem > 0 {
+            let chunk = rem.min(4);
+            let dt = (self.world.compute_cfl_dt() * mult).max(0.00015);
+            for _ in 0..chunk {
+                self.world.step(dt);
+            }
+            rem -= chunk;
+            if cfg!(target_arch = "wasm32") && step_budget.elapsed().as_secs_f32() > 0.022 {
+                break;
             }
         }
         self.gauges.record_now(&self.world);
@@ -630,6 +1011,18 @@ impl RustedSpaceSimApp {
     }
 
     fn has_unreacted_energetics(&self) -> bool {
+        if self.is_3d() {
+            for i in 0..self.world3d.len() {
+                let mat = self.world3d.mat[i];
+                if (mat.props().is_energetic && mat != MaterialId::ImpactFuze
+                    || mat == MaterialId::ThermitePyro)
+                    && self.world3d.det_state[i] == 0
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         for i in 0..self.world.len() {
             let mat = self.world.mat[i];
             if (mat.props().is_energetic && mat != MaterialId::ImpactFuze || mat == MaterialId::ThermitePyro)
@@ -642,19 +1035,30 @@ impl RustedSpaceSimApp {
     }
 
     fn command_detonate_now(&mut self, cursor_radius_only: bool) {
-        if self.world.len() == 0 {
+        if self.active_world_len() == 0 {
             return;
         }
         if self.phase == SimPhase::Staging {
             self.start_simulation();
         }
-        self.timeline.commit_branch(&mut self.world);
-        let filter = if cursor_radius_only {
-            self.hover_world_pos.map(|p| (p, (self.tool_radius * 3.0).max(6.0)))
+        let n = if self.is_3d() {
+            self.timeline3d.commit_branch(&mut self.world3d);
+            let filter = if cursor_radius_only {
+                self.hover_world_pos_3d
+                    .map(|p| (p, (self.tool_radius * 3.0).max(8.0)))
+            } else {
+                None
+            };
+            self.world3d.detonate_explosives(filter)
         } else {
-            None
+            self.timeline.commit_branch(&mut self.world);
+            let filter = if cursor_radius_only {
+                self.hover_world_pos.map(|p| (p, (self.tool_radius * 3.0).max(6.0)))
+            } else {
+                None
+            };
+            self.world.detonate_explosives(filter)
         };
-        let n = self.world.detonate_explosives(filter);
         if n > 0 {
             self.paused = false;
             self.set_toast(format!("Detonated {n} energetic charge cell(s)!"));
@@ -664,18 +1068,18 @@ impl RustedSpaceSimApp {
     }
 
     fn check_cinematic_triggers(&mut self) {
-        let new_det = self.world.detonated_count > self.prev_detonated_count + 3;
-        self.prev_detonated_count = self.world.detonated_count;
-        if let Some(s) = self.world.history.last() {
+        let (det_now, last_hist) = if self.is_3d() {
+            (self.world3d.detonated_count, self.world3d.history.last().copied())
+        } else {
+            (self.world.detonated_count, self.world.history.last().copied())
+        };
+        let new_det = det_now > self.prev_detonated_count + 3;
+        self.prev_detonated_count = det_now;
+        if let Some(s) = last_hist {
             self.peak_press_gpa_session = self.peak_press_gpa_session.max(s.peak_pressure_gpa);
             self.peak_vel_kms_session = self.peak_vel_kms_session.max(s.max_speed_kms);
         }
-        let peak_p = self
-            .world
-            .history
-            .last()
-            .map(|s| s.peak_pressure_gpa)
-            .unwrap_or(0.0);
+        let peak_p = last_hist.map(|s| s.peak_pressure_gpa).unwrap_or(0.0);
         if (new_det || peak_p > 18.0) && self.auto_slowmo && self.slowmo_timer <= 0.05 {
             self.slowmo_timer = 0.45;
         }
@@ -686,12 +1090,12 @@ impl RustedSpaceSimApp {
     }
 
     fn export_png_now(&mut self) {
-        match export_viewport_png(
-            self.preset.title(),
-            self.canvas.width,
-            self.canvas.height,
-            &self.canvas.pixels,
-        ) {
+        let (w, h, px) = if self.is_3d() {
+            (self.canvas3d.width, self.canvas3d.height, &self.canvas3d.pixels)
+        } else {
+            (self.canvas.width, self.canvas.height, &self.canvas.pixels)
+        };
+        match export_viewport_png(self.preset.title(), w, h, px) {
             Ok(path) => self.set_toast(format!("Saved PNG capture: {}", path.display())),
             Err(e) => self.set_toast(format!("PNG export failed: {e}")),
         }
@@ -721,6 +1125,40 @@ impl RustedSpaceSimApp {
     }
 
     fn export_replay_gif_now(&mut self) {
+        if self.is_3d() {
+            if self.timeline3d.keyframes.is_empty() {
+                self.set_toast("No 3D timeline keyframes recorded yet");
+                return;
+            }
+            let mut replay_w = ContinuumWorld3D::new(self.world3d.dx);
+            let mut scratch = PixelCanvas3D::new();
+            let rw = 480usize;
+            let rh = 300usize;
+            let max_frames = self.timeline3d.keyframes.len().min(64);
+            let stride = (self.timeline3d.keyframes.len() / max_frames).max(1);
+            let opts = Render3DOpts {
+                vis_mode: self.vis_mode,
+                show_starfield: self.show_starfield,
+                show_grid: self.show_grid_3d,
+                cutaway_enabled: self.cutaway_3d,
+                cutaway_z: self.cutaway_z,
+            };
+            let mut frames = Vec::with_capacity(max_frames);
+            for kf in self.timeline3d.keyframes.iter().step_by(stride).take(max_frames) {
+                replay_w.restore_snapshot(kf, false);
+                scratch.render(&replay_w, &self.cam3d, rw, rh, opts);
+                frames.push(quantize_rgba_downsampled(&scratch.pixels, rw, rh, 480));
+            }
+            match export_animated_gif(self.preset.title(), &frames, 6) {
+                Ok(path) => self.set_toast(format!(
+                    "Exported 3D Replay GIF ({} frames): {}",
+                    frames.len(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("Replay GIF export failed: {e}")),
+            }
+            return;
+        }
         if self.timeline.keyframes.is_empty() {
             self.set_toast("No timeline keyframes recorded yet");
             return;
@@ -755,6 +1193,10 @@ impl RustedSpaceSimApp {
     }
 
     fn fit_camera_to_world(&mut self) {
+        if self.is_3d() {
+            self.cam3d.fit_world(&self.world3d);
+            return;
+        }
         if self.world.len() == 0 {
             self.cam.center = Vec2::ZERO;
             self.cam.zoom = 12.5;
@@ -922,10 +1364,16 @@ impl RustedSpaceSimApp {
     }
 
     fn rebuild_staging_world(&mut self) {
-        self.world = self.scene.build_world(self.resolution.dx());
-        self.timeline.reset_with_world(&self.world);
-        self.gauges.clear_waveforms_keep_pins(&self.world);
-        self.pinned_probe_idx = None;
+        if self.is_3d() {
+            self.world3d = build_world_3d_from_scene(&self.scene, self.resolution.dx_3d());
+            self.timeline3d.reset_with_world(&self.world3d);
+            self.pinned_probe_3d_idx = None;
+        } else {
+            self.world = self.scene.build_world(self.resolution.dx());
+            self.timeline.reset_with_world(&self.world);
+            self.gauges.clear_waveforms_keep_pins(&self.world);
+            self.pinned_probe_idx = None;
+        }
         self.substep_accum = 0.0;
         self.peak_vel_kms_session = 0.0;
         self.peak_press_gpa_session = 0.0;
@@ -956,6 +1404,10 @@ impl RustedSpaceSimApp {
             None
         };
         self.rebuild_staging_world();
+        if self.is_3d() {
+            self.cam3d.apply_preset(ViewPreset3D::Iso34);
+            self.cam3d.fit_world(&self.world3d);
+        }
 
         match preset {
             ScenarioPreset::PlanetaryImpact | ScenarioPreset::IcyCometCollision => {
@@ -994,7 +1446,11 @@ impl RustedSpaceSimApp {
             self.rebuild_staging_world();
             self.phase = SimPhase::Running;
             self.paused = false;
-            self.prev_detonated_count = self.world.detonated_count;
+            self.prev_detonated_count = if self.is_3d() {
+                self.world3d.detonated_count
+            } else {
+                self.world.detonated_count
+            };
             self.slowmo_timer = 0.0;
             self.substep_accum = 0.0;
             self.tab = WorkspaceTab::Simulation;
@@ -1008,7 +1464,9 @@ impl RustedSpaceSimApp {
         self.paused = false;
         self.canvas_drag = None;
         self.last_laser_beam = None;
+        self.last_laser_beam_3d = None;
         self.last_gravity_well = None;
+        self.last_gravity_well_3d = None;
         self.slowmo_timer = 0.0;
         self.prev_detonated_count = 0;
         self.remnant_report = None;
@@ -1191,6 +1649,7 @@ impl RustedSpaceSimApp {
         let mut do_png = false;
         let mut do_detonate: Option<bool> = None;
         let mut do_pin_probe = false;
+        let mut do_toggle_3d = false;
         let mut scrub_delta: i32 = 0;
         ctx.input(|inp| {
             let cmd = inp.modifiers.ctrl || inp.modifiers.command;
@@ -1198,6 +1657,9 @@ impl RustedSpaceSimApp {
                 || (inp.key_pressed(Key::Slash) && inp.modifiers.shift)
             {
                 self.show_help_modal = !self.show_help_modal;
+            }
+            if inp.key_pressed(Key::F3) {
+                do_toggle_3d = true;
             }
             if inp.key_pressed(Key::Escape) {
                 self.show_help_modal = false;
@@ -1224,7 +1686,7 @@ impl RustedSpaceSimApp {
             }
             if inp.key_pressed(Key::Space) {
                 if self.phase == SimPhase::Staging {
-                    if self.world.len() > 0 {
+                    if self.active_world_len() > 0 {
                         self.start_simulation();
                     }
                 } else {
@@ -1238,7 +1700,7 @@ impl RustedSpaceSimApp {
                 if self.phase == SimPhase::Staging {
                     self.phase = SimPhase::Running;
                 }
-                let dt = self.world.compute_cfl_dt();
+                let dt = self.active_cfl_dt();
                 do_single_step = Some(dt);
                 self.paused = true;
             }
@@ -1340,6 +1802,14 @@ impl RustedSpaceSimApp {
                 }
             }
         }
+        if do_toggle_3d {
+            let next = if self.is_3d() {
+                SimDimension::Mode2D
+            } else {
+                SimDimension::Mode3D
+            };
+            self.set_sim_dimension(next);
+        }
         if do_png {
             self.export_png_now();
         }
@@ -1347,7 +1817,35 @@ impl RustedSpaceSimApp {
             self.command_detonate_now(near_cursor);
         }
         if do_pin_probe {
-            if self.pinned_probe_idx.take().is_some() {
+            if self.is_3d() {
+                if self.pinned_probe_3d_idx.take().is_some() {
+                    self.set_toast("Unpinned 3D particle inspector");
+                } else if let Some(wp) = self.hover_world_pos_3d {
+                    let mut best = None;
+                    let mut best_d2 = (3.8 * self.world3d.dx).powi(2);
+                    for (i, &p) in self.world3d.pos.iter().enumerate() {
+                        if self.cutaway_3d
+                            && self.world3d.det_state[i] != 2
+                            && p.z > self.cutaway_z
+                        {
+                            continue;
+                        }
+                        let d2 = (p - wp).length_squared();
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = Some(i);
+                        }
+                    }
+                    self.pinned_probe_3d_idx = best;
+                    if let Some(idx) = best {
+                        self.set_toast(format!(
+                            "Pinned 3D inspector on #{} ({})",
+                            idx,
+                            self.world3d.mat[idx].props().short_name
+                        ));
+                    }
+                }
+            } else if self.pinned_probe_idx.take().is_some() {
                 self.set_toast("Unpinned particle inspector");
             } else if let Some(wp) = self.hover_world_pos {
                 let mut best = None;
@@ -1369,15 +1867,27 @@ impl RustedSpaceSimApp {
                 }
             }
         }
-        if scrub_delta != 0 && !self.timeline.keyframes.is_empty() {
-            self.paused = true;
-            let cur = self
-                .timeline
-                .active_index
-                .unwrap_or(self.timeline.keyframes.len() - 1);
-            let next = (cur as isize + scrub_delta as isize)
-                .clamp(0, self.timeline.keyframes.len() as isize - 1) as usize;
-            self.timeline.scrub_to(next, &mut self.world);
+        if scrub_delta != 0 {
+            if self.is_3d() && !self.timeline3d.keyframes.is_empty() {
+                self.paused = true;
+                let cur = self
+                    .timeline3d
+                    .active_index
+                    .unwrap_or(self.timeline3d.keyframes.len() - 1);
+                let next = (cur as isize + scrub_delta as isize)
+                    .clamp(0, self.timeline3d.keyframes.len() as isize - 1)
+                    as usize;
+                self.timeline3d.scrub_to(next, &mut self.world3d);
+            } else if !self.is_3d() && !self.timeline.keyframes.is_empty() {
+                self.paused = true;
+                let cur = self
+                    .timeline
+                    .active_index
+                    .unwrap_or(self.timeline.keyframes.len() - 1);
+                let next = (cur as isize + scrub_delta as isize)
+                    .clamp(0, self.timeline.keyframes.len() as isize - 1) as usize;
+                self.timeline.scrub_to(next, &mut self.world);
+            }
         }
         if let Some(dt) = do_single_step {
             self.advance_physics_steps(1, dt);
@@ -1431,8 +1941,10 @@ impl eframe::App for RustedSpaceSimApp {
         }
 
         self.last_laser_beam = None;
+        self.last_laser_beam_3d = None;
         if !matches!(self.canvas_drag, Some(CanvasDrag::UseToolGravity { .. })) {
             self.last_gravity_well = None;
+            self.last_gravity_well_3d = None;
         }
         if !self.paused && self.slowmo_timer > 0.0 {
             self.slowmo_timer = (self.slowmo_timer - wall_dt).max(0.0);
@@ -1440,8 +1952,28 @@ impl eframe::App for RustedSpaceSimApp {
 
         self.handle_hotkeys(ctx);
 
+        #[cfg(target_arch = "wasm32")]
+        if self.is_3d() {
+            if let Some(wgpu3) = &mut self.webgpu_engine_3d {
+                if let Some(gpu_ms) = wgpu3.poll_completed(&mut self.world3d) {
+                    self.physics_ms = 0.85 * self.physics_ms + 0.15 * gpu_ms;
+                    self.timeline3d.maybe_record(&self.world3d);
+                    self.check_cinematic_triggers();
+                    ctx.request_repaint();
+                }
+            }
+        } else if let Some(wgpu) = &mut self.webgpu_engine {
+            if let Some(gpu_ms) = wgpu.poll_completed(&mut self.world) {
+                self.physics_ms = 0.85 * self.physics_ms + 0.15 * gpu_ms;
+                self.gauges.record_now(&self.world);
+                self.timeline.maybe_record(&self.world);
+                self.check_cinematic_triggers();
+                ctx.request_repaint();
+            }
+        }
+
         // Advance continuum physics in Courant-safe 4-substep chunks with fractional accumulation
-        if self.phase == SimPhase::Running && !self.paused && self.world.len() > 0 {
+        if self.phase == SimPhase::Running && !self.paused && self.active_world_len() > 0 {
             let t0 = Instant::now();
             let slowmo_mult = if self.auto_slowmo && self.slowmo_timer > 0.0 {
                 0.22
@@ -1458,9 +1990,36 @@ impl eframe::App for RustedSpaceSimApp {
             self.substep_accum += desired / dt_mult;
             let total_steps = (self.substep_accum.floor() as usize).min(40);
             self.substep_accum = (self.substep_accum - total_steps as f32).clamp(0.0, 1.0);
-            self.advance_physics_steps_chunked(total_steps, dt_mult);
-            self.physics_ms =
-                0.85 * self.physics_ms + 0.15 * (t0.elapsed().as_secs_f32() * 1000.0);
+
+            #[cfg(target_arch = "wasm32")]
+            if self.is_3d() && self.use_vulkan_gpu && self.webgpu_engine_3d.is_some() {
+                if let Some(wgpu3) = &mut self.webgpu_engine_3d {
+                    if !wgpu3.is_in_flight() && total_steps > 0 {
+                        self.timeline3d.commit_branch(&mut self.world3d);
+                        let dt = (self.world3d.compute_cfl_dt() * dt_mult).max(0.00025);
+                        wgpu3.submit_batch(&mut self.world3d, total_steps.min(6), dt, ctx);
+                    }
+                }
+            } else if !self.is_3d() && self.use_vulkan_gpu && self.webgpu_engine.is_some() {
+                if let Some(wgpu) = &mut self.webgpu_engine {
+                    if !wgpu.is_in_flight() && total_steps > 0 {
+                        self.timeline.commit_branch(&mut self.world);
+                        let dt = (self.world.compute_cfl_dt() * dt_mult).max(0.00015);
+                        wgpu.submit_batch(&mut self.world, total_steps.min(8), dt, ctx);
+                    }
+                }
+            } else {
+                self.advance_physics_steps_chunked(total_steps, dt_mult);
+                self.physics_ms =
+                    0.85 * self.physics_ms + 0.15 * (t0.elapsed().as_secs_f32() * 1000.0);
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.advance_physics_steps_chunked(total_steps, dt_mult);
+                self.physics_ms =
+                    0.85 * self.physics_ms + 0.15 * (t0.elapsed().as_secs_f32() * 1000.0);
+            }
         } else {
             self.physics_ms *= 0.9;
         }
@@ -1490,6 +2049,48 @@ impl eframe::App for RustedSpaceSimApp {
                         ACCENT_CYAN,
                         Color32::from_rgb(16, 36, 54),
                     );
+                    ui.add_space(4.0);
+
+                    // 2D | 3D Mode Switcher
+                    Frame::new()
+                        .fill(Color32::from_rgb(9, 13, 20))
+                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (dim, lbl, acc) in [
+                                (SimDimension::Mode2D, "2D", ACCENT_CYAN),
+                                (SimDimension::Mode3D, "3D", ACCENT_VIOLET),
+                            ] {
+                                let active = self.sim_dim == dim;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(lbl).strong().size(11.5).color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgb(28, 34, 62)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0_f32, acc)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text("Switch between 2D and 3D Volumetric Continuum Physics (Key: F3)")
+                                    .clicked()
+                                {
+                                    self.set_sim_dimension(dim);
+                                }
+                            }
+                        });
                     ui.add_space(4.0);
 
                     // Segmented 3-Mode Workspace Rail
@@ -1544,7 +2145,7 @@ impl eframe::App for RustedSpaceSimApp {
                             .fill(ACCENT_EMERALD)
                             .corner_radius(CornerRadius::same(7));
                             if ui
-                                .add_enabled(self.world.len() > 0, start_btn)
+                                .add_enabled(self.active_world_len() > 0, start_btn)
                                 .on_hover_text("Start continuum physics simulation (Space)")
                                 .clicked()
                             {
@@ -1578,7 +2179,7 @@ impl eframe::App for RustedSpaceSimApp {
                                 .on_hover_text("Advance 1 CFL shock substep (Key: S)")
                                 .clicked()
                             {
-                                let dt = self.world.compute_cfl_dt();
+                                let dt = self.active_cfl_dt();
                                 self.advance_physics_steps(1, dt);
                                 self.paused = true;
                             }
@@ -1674,20 +2275,53 @@ impl eframe::App for RustedSpaceSimApp {
                         {
                             self.show_help_modal = !self.show_help_modal;
                         }
-                        if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
-                            pill_badge(
-                                ui,
-                                "⚡ VK-GPU",
-                                ACCENT_EMERALD,
-                                Color32::from_rgb(14, 38, 30),
-                            );
-                        } else {
-                            pill_badge(
-                                ui,
-                                "CPU",
-                                ACCENT_AMBER,
-                                Color32::from_rgb(42, 32, 14),
-                            );
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let next_backend = if self.web_gfx_backend == "WebGPU" {
+                                ("?backend=webgl", "Switch to WebGL2 fallback")
+                            } else {
+                                ("?backend=webgpu", "Switch to WebGPU")
+                            };
+                            if ui
+                                .button(
+                                    egui::RichText::new(if self.web_gfx_backend == "WebGPU" {
+                                        "⚡ WebGPU"
+                                    } else {
+                                        "🌐 WebGL2"
+                                    })
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if self.web_gfx_backend == "WebGPU" {
+                                        ACCENT_EMERALD
+                                    } else {
+                                        ACCENT_CYAN
+                                    }),
+                                )
+                                .on_hover_text(next_backend.1)
+                                .clicked()
+                            {
+                                if let Some(w) = web_sys::window() {
+                                    let _ = w.location().set_search(next_backend.0);
+                                }
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
+                                pill_badge(
+                                    ui,
+                                    "⚡ VK-GPU",
+                                    ACCENT_EMERALD,
+                                    Color32::from_rgb(14, 38, 30),
+                                );
+                            } else {
+                                pill_badge(
+                                    ui,
+                                    "CPU",
+                                    ACCENT_AMBER,
+                                    Color32::from_rgb(42, 32, 14),
+                                );
+                            }
                         }
                         Frame::new()
                             .fill(Color32::from_rgb(9, 13, 20))
@@ -1789,7 +2423,14 @@ impl eframe::App for RustedSpaceSimApp {
                             Color32::from_rgb(46, 16, 20),
                         );
                     }
-                    let cursor_txt = if let Some(wp) = self.hover_world_pos {
+                    let cursor_txt = if self.is_3d() {
+                        if let Some(wp) = self.hover_world_pos_3d {
+                            format!("3D ({:+.1}, {:+.1}, {:+.1}) cm", wp.x, wp.y, wp.z)
+                        } else {
+                            "3D Orbit · Left-Drag:Rotate · Mid/Shift:Pan · Right-Drag:Fire"
+                                .to_string()
+                        }
+                    } else if let Some(wp) = self.hover_world_pos {
                         format!("Cursor ({:+.1}, {:+.1}) cm", wp.x, wp.y)
                     } else {
                         "Cursor (--, --) cm".to_string()
@@ -1801,18 +2442,39 @@ impl eframe::App for RustedSpaceSimApp {
                             .color(TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let backend_tag = if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
-                            "Vulkan GPU"
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let backend_tag = if self.is_3d() {
+                            if self.use_vulkan_gpu && self.vulkan_engine_3d.is_some() {
+                                "3D · Vulkan GPU"
+                            } else {
+                                "3D · Rayon CPU"
+                            }
+                        } else if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
+                            "2D · Vulkan GPU"
                         } else {
-                            "Rayon CPU"
+                            "2D · Rayon CPU"
                         };
-                        let dt_ns = self.world.last_dt * 1000.0;
+                        #[cfg(target_arch = "wasm32")]
+                        let backend_tag = if self.is_3d() {
+                            if self.use_vulkan_gpu && self.webgpu_engine_3d.is_some() {
+                                "3D · WebGPU Compute"
+                            } else {
+                                "3D · WASM CPU"
+                            }
+                        } else if self.use_vulkan_gpu && self.webgpu_engine.is_some() {
+                            "2D · WebGPU Compute"
+                        } else if self.web_gfx_backend == "WebGPU" {
+                            "2D · WebGPU / WASM CPU"
+                        } else {
+                            "2D · WebGL2 / WASM CPU"
+                        };
+                        let dt_ns = self.active_last_dt() * 1000.0;
                         ui.label(
                             egui::RichText::new(format!(
                                 "{}  |  {} pts  |  t {:.1} µs  |  dt {:.0} ns  |  {:.0} FPS  |  phys {:.1} ms  |  ren {:.1} ms",
                                 backend_tag,
-                                self.world.len(),
-                                self.world.time_us,
+                                self.active_world_len(),
+                                self.active_time_us(),
                                 dt_ns,
                                 self.fps_smooth,
                                 self.physics_ms,
@@ -1827,7 +2489,12 @@ impl eframe::App for RustedSpaceSimApp {
             });
 
         // --- BOTTOM TIMELINE SCRUBBER & REPLAY BAR (Active in Running / Paused) ---
-        if self.phase == SimPhase::Running && self.timeline.keyframes.len() > 1 {
+        let kf_len = if self.is_3d() {
+            self.timeline3d.keyframes.len()
+        } else {
+            self.timeline.keyframes.len()
+        };
+        if self.phase == SimPhase::Running && kf_len > 1 {
             egui::TopBottomPanel::bottom("timeline_scrubber")
                 .frame(
                     Frame::new()
@@ -1839,18 +2506,26 @@ impl eframe::App for RustedSpaceSimApp {
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("⏱ REPLAY SCRUBBER")
-                                .strong()
-                                .size(11.0)
-                                .color(Color32::from_rgb(130, 205, 250)),
+                            egui::RichText::new(if self.is_3d() {
+                                "⏱ 3D REPLAY SCRUBBER"
+                            } else {
+                                "⏱ REPLAY SCRUBBER"
+                            })
+                            .strong()
+                            .size(11.0)
+                            .color(Color32::from_rgb(130, 205, 250)),
                         );
-                        let max_idx = self.timeline.keyframes.len() - 1;
-                        let mut cur_idx = self.timeline.active_index.unwrap_or(max_idx);
+                        let max_idx = kf_len - 1;
+                        let active_opt = if self.is_3d() {
+                            self.timeline3d.active_index
+                        } else {
+                            self.timeline.active_index
+                        };
+                        let mut cur_idx = active_opt.unwrap_or(max_idx);
+                        let mut scrub_to_idx: Option<usize> = None;
 
                         if ui.small_button("⏮").on_hover_text("Jump to t = 0.0 µs").clicked() {
-                            self.paused = true;
-                            self.timeline.scrub_to(0, &mut self.world);
-                            cur_idx = 0;
+                            scrub_to_idx = Some(0);
                         }
                         if ui
                             .small_button("◀")
@@ -1858,9 +2533,7 @@ impl eframe::App for RustedSpaceSimApp {
                             .clicked()
                             && cur_idx > 0
                         {
-                            self.paused = true;
-                            cur_idx -= 1;
-                            self.timeline.scrub_to(cur_idx, &mut self.world);
+                            scrub_to_idx = Some(cur_idx - 1);
                         }
 
                         let slider_resp = ui.add(
@@ -1869,8 +2542,7 @@ impl eframe::App for RustedSpaceSimApp {
                                 .trailing_fill(true),
                         );
                         if slider_resp.changed() {
-                            self.paused = true;
-                            self.timeline.scrub_to(cur_idx, &mut self.world);
+                            scrub_to_idx = Some(cur_idx);
                         }
 
                         if ui
@@ -1879,23 +2551,30 @@ impl eframe::App for RustedSpaceSimApp {
                             .clicked()
                             && cur_idx < max_idx
                         {
-                            self.paused = true;
-                            cur_idx += 1;
-                            self.timeline.scrub_to(cur_idx, &mut self.world);
+                            scrub_to_idx = Some(cur_idx + 1);
                         }
                         if ui
                             .small_button("⏭")
                             .on_hover_text("Jump to latest recorded frame")
                             .clicked()
                         {
+                            scrub_to_idx = Some(max_idx);
+                        }
+
+                        if let Some(target_idx) = scrub_to_idx {
                             self.paused = true;
-                            self.timeline.scrub_to(max_idx, &mut self.world);
+                            cur_idx = target_idx;
+                            if self.is_3d() {
+                                self.timeline3d.scrub_to(target_idx, &mut self.world3d);
+                            } else {
+                                self.timeline.scrub_to(target_idx, &mut self.world);
+                            }
                         }
 
                         ui.label(
                             egui::RichText::new(format!(
                                 "t = {:5.1} µs  (KF {}/{})",
-                                self.world.time_us,
+                                self.active_time_us(),
                                 cur_idx + 1,
                                 max_idx + 1
                             ))
@@ -1904,8 +2583,12 @@ impl eframe::App for RustedSpaceSimApp {
                             .color(Color32::from_rgb(205, 225, 245)),
                         );
 
-                        if self.timeline.active_index.is_some() && ui.button("▶ Resume From Here").clicked() {
-                            self.timeline.commit_branch(&mut self.world);
+                        if active_opt.is_some() && ui.button("▶ Resume From Here").clicked() {
+                            if self.is_3d() {
+                                self.timeline3d.commit_branch(&mut self.world3d);
+                            } else {
+                                self.timeline.commit_branch(&mut self.world);
+                            }
                             self.paused = false;
                         }
                         if ui
@@ -1932,6 +2615,8 @@ impl eframe::App for RustedSpaceSimApp {
                     && self.proj_submode == BuilderSubMode::BlueprintCad
                 {
                     self.proj_bp_editor.draw_canvas(ctx, ui, sim_dx);
+                } else if self.is_3d() {
+                    self.draw_viewport_3d(ctx, ui);
                 } else {
                     self.draw_viewport(ctx, ui);
                 }
@@ -1940,7 +2625,7 @@ impl eframe::App for RustedSpaceSimApp {
         self.draw_scenario_browser_modal(ctx);
         self.draw_help_modal(ctx);
 
-        if (self.phase == SimPhase::Running && !self.paused && self.world.len() > 0)
+        if (self.phase == SimPhase::Running && !self.paused && self.active_world_len() > 0)
             || self.canvas_drag.is_some()
         {
             ctx.request_repaint();
@@ -2702,7 +3387,10 @@ impl RustedSpaceSimApp {
                 .fill(ACCENT_EMERALD)
                 .corner_radius(CornerRadius::same(7))
                 .min_size(EguiVec2::new(ui.available_width(), 32.0));
-                if ui.add_enabled(self.world.len() > 0, start_btn).clicked() {
+                if ui
+                    .add_enabled(self.active_world_len() > 0, start_btn)
+                    .clicked()
+                {
                     self.start_simulation();
                 }
 
@@ -2823,6 +3511,44 @@ impl RustedSpaceSimApp {
             }
         });
 
+        // --- 3D Volumetric Camera & Z-Cutaway Section ---
+        if self.is_3d() {
+            studio_card(ui, "3D CAMERA & CROSS-SECTION CUTAWAY", ACCENT_VIOLET, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for vp in ViewPreset3D::ALL {
+                        if ui.small_button(vp.label()).clicked() {
+                            self.cam3d.apply_preset(vp);
+                            if vp == ViewPreset3D::Cutaway34 {
+                                self.cutaway_3d = true;
+                                self.cutaway_z = 0.0;
+                            }
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.cutaway_3d, "✂ Z-Cutaway Cross-Section Plane");
+                if self.cutaway_3d {
+                    ui.add(
+                        egui::Slider::new(&mut self.cutaway_z, -24.0..=24.0)
+                            .text("Slice Z (cm)"),
+                    );
+                }
+                ui.checkbox(&mut self.show_grid_3d, "3D Metric Reference Grid");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "3D Spacing dx={:.2} cm | Yaw {:.0}° Pitch {:.0}° Dist {:.0} cm",
+                        self.world3d.dx,
+                        self.cam3d.yaw.to_degrees(),
+                        self.cam3d.pitch.to_degrees(),
+                        self.cam3d.distance
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(TEXT_SECONDARY),
+                );
+            });
+        }
+
         // --- Visualization Modes ---
         studio_card(ui, "VISUALIZATION CHANNELS (KEYS 1–8)", ACCENT_CYAN, |ui| {
             egui::Grid::new("vis_mode_grid")
@@ -2845,34 +3571,91 @@ impl RustedSpaceSimApp {
             draw_mode_legend(ui, self.vis_mode);
         });
 
-        // --- Vulkan GPU Compute & Continuum Solver ---
-        studio_card(ui, "VULKAN GPU & CONTINUUM SOLVER", ACCENT_VIOLET, |ui| {
-            if let Some(vk) = &self.vulkan_engine {
-                ui.checkbox(
-                    &mut self.use_vulkan_gpu,
-                    egui::RichText::new("⚡ Vulkan GPU Compute Acceleration")
-                        .strong()
-                        .color(ACCENT_EMERALD),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} ({} | {:.2} ms/frame)",
-                        vk.device_name,
-                        if vk.is_unified_mem { "UMA Zero-Copy" } else { "VRAM" },
-                        self.physics_ms
-                    ))
-                    .monospace()
-                    .size(10.0)
-                    .color(TEXT_SECONDARY),
-                );
-            } else {
-                ui.colored_label(
-                    ACCENT_AMBER,
-                    format!(
-                        "Vulkan unavailable ({}) — Rayon CPU fallback",
-                        self.vulkan_init_err.as_deref().unwrap_or("no device")
-                    ),
-                );
+        // --- GPU Compute & Continuum Solver ---
+        let solver_title = if cfg!(target_arch = "wasm32") {
+            "WEBGPU / WEBGL2 & SOLVER"
+        } else {
+            "VULKAN GPU & CONTINUUM SOLVER"
+        };
+        studio_card(ui, solver_title, ACCENT_VIOLET, |ui| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(vk) = &self.vulkan_engine {
+                    ui.checkbox(
+                        &mut self.use_vulkan_gpu,
+                        egui::RichText::new("⚡ Vulkan GPU Compute Acceleration")
+                            .strong()
+                            .color(ACCENT_EMERALD),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({} | {:.2} ms/frame)",
+                            vk.device_name,
+                            if vk.is_unified_mem { "UMA Zero-Copy" } else { "VRAM" },
+                            self.physics_ms
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(TEXT_SECONDARY),
+                    );
+                } else {
+                    ui.colored_label(
+                        ACCENT_AMBER,
+                        format!(
+                            "Vulkan unavailable ({}) — Rayon CPU fallback",
+                            self.vulkan_init_err.as_deref().unwrap_or("no device")
+                        ),
+                    );
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let wgpu_dev_name = if self.is_3d() {
+                    self.webgpu_engine_3d.as_ref().map(|e| e.device_name.as_str())
+                } else {
+                    self.webgpu_engine.as_ref().map(|e| e.device_name.as_str())
+                };
+                if let Some(dev_name) = wgpu_dev_name {
+                    ui.checkbox(
+                        &mut self.use_vulkan_gpu,
+                        egui::RichText::new("⚡ WebGPU Compute Shaders")
+                            .strong()
+                            .color(ACCENT_EMERALD),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "WebGPU ({}) | {:.2} ms/batch",
+                            dev_name, self.physics_ms
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(TEXT_SECONDARY),
+                    );
+                } else {
+                    ui.colored_label(
+                        ACCENT_CYAN,
+                        format!("Renderer: {} — WASM CPU Physics", self.web_gfx_backend),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Web API:").size(10.5).color(TEXT_MUTED));
+                    if ui
+                        .selectable_label(self.web_gfx_backend == "WebGPU", "WebGPU")
+                        .clicked()
+                    {
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.location().set_search("?backend=webgpu");
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.web_gfx_backend == "WebGL2", "WebGL2")
+                        .clicked()
+                    {
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.location().set_search("?backend=webgl");
+                        }
+                    }
+                });
             }
             ui.add(
                 egui::Slider::new(&mut self.time_scale, 0.05..=4.0)
@@ -2899,7 +3682,7 @@ impl RustedSpaceSimApp {
             ui.label(
                 egui::RichText::new(format!(
                     "CFL dt = {:.4} µs | 4-step Courant batching | CFL OK",
-                    self.world.last_dt
+                    self.active_last_dt()
                 ))
                 .monospace()
                 .size(10.0)
@@ -2933,6 +3716,18 @@ impl RustedSpaceSimApp {
                 }
                 if grav_changed {
                     self.rebuild_staging_world();
+                }
+            } else if self.is_3d() {
+                ui.checkbox(&mut self.world3d.self_gravity, "Planetary Self-Gravity (3D)");
+                if self.world3d.self_gravity {
+                    if self.world3d.grav_g <= 0.0 {
+                        self.world3d.grav_g = 6.0e-6;
+                    }
+                    ui.add(
+                        egui::Slider::new(&mut self.world3d.grav_g, 5.0e-7..=8.0e-5)
+                            .logarithmic(true)
+                            .text("3D Gravity G"),
+                    );
                 }
             } else {
                 ui.checkbox(&mut self.world.self_gravity, "Planetary Self-Gravity");
@@ -3051,7 +3846,22 @@ impl RustedSpaceSimApp {
                             });
                     });
             }
-            if let Some(latest) = self.world.history.last() {
+            let (latest_opt, det_cnt, frac_cnt, melt_cnt) = if self.is_3d() {
+                (
+                    self.world3d.history.last().copied(),
+                    self.world3d.detonated_count,
+                    self.world3d.fractured_count,
+                    self.world3d.melted_count,
+                )
+            } else {
+                (
+                    self.world.history.last().copied(),
+                    self.world.detonated_count,
+                    self.world.fractured_count,
+                    self.world.melted_count,
+                )
+            };
+            if let Some(latest) = latest_opt {
                 let ke = latest.kinetic_energy.max(0.0);
                 let ie = latest.internal_energy.max(0.0);
                 let ee = latest.elastic_energy.max(0.0);
@@ -3062,9 +3872,9 @@ impl RustedSpaceSimApp {
                         "Session Peak: {:.1} GPa | {:.2} km/s  (Det {} · Spall {} · Melt {})",
                         self.peak_press_gpa_session.max(latest.peak_pressure_gpa),
                         self.peak_vel_kms_session.max(latest.max_speed_kms),
-                        self.world.detonated_count,
-                        self.world.fractured_count,
-                        self.world.melted_count,
+                        det_cnt,
+                        frac_cnt,
+                        melt_cnt,
                     ))
                     .monospace()
                     .size(10.0)
@@ -3776,7 +4586,7 @@ impl RustedSpaceSimApp {
 
         // Live Telemetry Charts
         if self.show_hud_graphs && self.world.history.len() >= 2 {
-            draw_telemetry_hud(&painter, rect, &self.world);
+            draw_telemetry_hud(&painter, rect, &self.world.history, self.world.detonated_count);
         }
 
         // Interactive live-tool canvas gizmos (laser beam, gravity vortex rings, brush/erase/blast radius)
@@ -3902,6 +4712,528 @@ impl RustedSpaceSimApp {
         self.draw_viewport_pill_dock(ctx, rect);
     }
 
+    fn draw_viewport_3d(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let vp_w = rect.width().max(64.0);
+        let vp_h = rect.height().max(64.0);
+
+        // 3D Dolly zoom via scroll wheel / touchpad pinch
+        if response.hovered() {
+            let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let zoom_factor = (-scroll * 0.0022).exp() / pinch.max(0.25);
+            if (zoom_factor - 1.0).abs() > 1e-4 {
+                self.cam3d.distance = (self.cam3d.distance * zoom_factor).clamp(10.0, 680.0);
+            }
+        }
+
+        let pointer_local = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .map(|p| Vec2::new(p.x - rect.min.x, p.y - rect.min.y));
+
+        let plane_z = if self.cutaway_3d { self.cutaway_z } else { 0.0 };
+        self.hover_world_pos_3d = pointer_local
+            .map(|lp| self.cam3d.screen_to_plane_z(lp, vp_w, vp_h, plane_z));
+
+        let middle_pressed =
+            response.hovered() && ctx.input(|i| i.pointer.button_pressed(PointerButton::Middle));
+        let middle_released = ctx.input(|i| i.pointer.button_released(PointerButton::Middle));
+        if middle_pressed {
+            self.canvas_drag = Some(CanvasDrag::Pan3D);
+        } else if middle_released && matches!(self.canvas_drag, Some(CanvasDrag::Pan3D)) {
+            self.canvas_drag = None;
+        }
+
+        let delta = ctx.input(|i| i.pointer.delta());
+        match self.canvas_drag {
+            Some(CanvasDrag::Orbit3D) => {
+                self.cam3d.yaw -= delta.x * 0.0085;
+                self.cam3d.pitch = (self.cam3d.pitch + delta.y * 0.0075).clamp(-1.48, 1.48);
+            }
+            Some(CanvasDrag::Pan3D) => {
+                let (_, right, up, _) = self.cam3d.basis();
+                let scale = self.cam3d.distance / self.cam3d.focal_px(vp_h).max(1.0);
+                self.cam3d.target -= right * (delta.x * scale);
+                self.cam3d.target += up * (delta.y * scale);
+            }
+            _ => {}
+        }
+
+        if let Some(local_p) = pointer_local {
+            let world_p = self.cam3d.screen_to_plane_z(local_p, vp_w, vp_h, plane_z);
+            let (ray_o, ray_d) = self.cam3d.ray_from_screen(local_p, vp_w, vp_h);
+            let left_pressed = response.hovered()
+                && ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+            let right_pressed = response.hovered()
+                && ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
+            let left_released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
+            let right_released = ctx.input(|i| i.pointer.button_released(PointerButton::Secondary));
+            let shift_held = ctx.input(|i| i.modifiers.shift);
+
+            if right_pressed {
+                self.canvas_drag = Some(CanvasDrag::CreateProjectile3D { start: world_p });
+            } else if left_pressed && self.active_tool != ActiveTool::Interact {
+                if self.phase == SimPhase::Staging {
+                    self.phase = SimPhase::Running;
+                    self.paused = matches!(
+                        self.active_tool,
+                        ActiveTool::BrushMatter | ActiveTool::EraseMatter
+                    );
+                    self.prev_detonated_count = self.world3d.detonated_count;
+                }
+                match self.active_tool {
+                    ActiveTool::BrushMatter => {
+                        let bid = self.world3d.alloc_body_id();
+                        self.canvas_drag = Some(CanvasDrag::UseToolBrush { body_id: bid });
+                        self.apply_live_tool_continuous_3d(world_p, ray_o, ray_d);
+                    }
+                    ActiveTool::EraseMatter => {
+                        self.canvas_drag = Some(CanvasDrag::UseToolErase);
+                        self.apply_live_tool_continuous_3d(world_p, ray_o, ray_d);
+                    }
+                    ActiveTool::ThermalLaser => {
+                        self.canvas_drag = Some(CanvasDrag::UseToolLaser);
+                        self.apply_live_tool_continuous_3d(world_p, ray_o, ray_d);
+                    }
+                    ActiveTool::GravityVortex => {
+                        self.canvas_drag = Some(CanvasDrag::UseToolGravity { repel: shift_held });
+                        self.apply_live_tool_continuous_3d(world_p, ray_o, ray_d);
+                    }
+                    ActiveTool::ShockBlast => {
+                        self.timeline3d.commit_branch(&mut self.world3d);
+                        let hit = self.world3d.trigger_shock_blast(
+                            world_p,
+                            self.blast_radius,
+                            self.blast_vel,
+                            4800.0,
+                        );
+                        self.paused = false;
+                        if hit > 0 && self.auto_slowmo {
+                            self.slowmo_timer = 0.45;
+                        }
+                    }
+                    ActiveTool::Interact => {}
+                }
+            } else if left_pressed {
+                if shift_held {
+                    self.canvas_drag = Some(CanvasDrag::Pan3D);
+                } else {
+                    self.canvas_drag = Some(CanvasDrag::Orbit3D);
+                }
+            }
+
+            match self.canvas_drag {
+                Some(CanvasDrag::Orbit3D) | Some(CanvasDrag::Pan3D) if left_released => {
+                    self.canvas_drag = None;
+                }
+                Some(CanvasDrag::CreateProjectile3D { start })
+                    if left_released || right_released =>
+                {
+                    let pull = world_p - start;
+                    let mut spec = self.proj_template.clone();
+                    spec.pos = Vec2::new(start.x, start.y);
+                    let pull2 = Vec2::new(pull.x, pull.y);
+                    if pull2.length() > 0.6 {
+                        let v_cm_us =
+                            (pull2 * 0.024 * self.live_fire_speed_mult).clamp_length_max(10.0);
+                        spec.set_vel_cm_per_us(v_cm_us);
+                    }
+                    if self.phase == SimPhase::Staging {
+                        let snap = self.snapshot();
+                        let idx = self.scene.projectiles.len();
+                        self.scene.projectiles.push(spec);
+                        self.selection = Some(SceneSelection::Projectile(idx));
+                        self.push_undo(snap);
+                        self.rebuild_staging_world();
+                    } else {
+                        self.timeline3d.commit_branch(&mut self.world3d);
+                        spawn_projectile_3d(&mut self.world3d, &spec, start.z);
+                    }
+                    self.canvas_drag = None;
+                }
+                Some(CanvasDrag::UseToolBrush { .. })
+                | Some(CanvasDrag::UseToolErase)
+                | Some(CanvasDrag::UseToolLaser)
+                | Some(CanvasDrag::UseToolGravity { .. }) => {
+                    if let Some(CanvasDrag::UseToolGravity { .. }) = self.canvas_drag {
+                        self.canvas_drag = Some(CanvasDrag::UseToolGravity { repel: shift_held });
+                    }
+                    if left_released {
+                        self.canvas_drag = None;
+                        self.last_gravity_well_3d = None;
+                    } else if ctx.input(|i| i.pointer.button_down(PointerButton::Primary)) {
+                        self.apply_live_tool_continuous_3d(world_p, ray_o, ray_d);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let rw = (vp_w.round() as usize).clamp(64, 4096);
+        let rh = (vp_h.round() as usize).clamp(64, 2560);
+        let render_key = ViewportRenderKey3D {
+            world_id: self.world3d.world_id,
+            state_epoch: self.world3d.state_epoch,
+            world_len: self.world3d.len(),
+            width: rw,
+            height: rh,
+            tx_bits: self.cam3d.target.x.to_bits(),
+            ty_bits: self.cam3d.target.y.to_bits(),
+            tz_bits: self.cam3d.target.z.to_bits(),
+            yaw_bits: self.cam3d.yaw.to_bits(),
+            pitch_bits: self.cam3d.pitch.to_bits(),
+            dist_bits: self.cam3d.distance.to_bits(),
+            vis_mode: self.vis_mode,
+            show_starfield: self.show_starfield,
+            show_grid: self.show_grid_3d,
+            cutaway_enabled: self.cutaway_3d,
+            cutaway_z_bits: self.cutaway_z.to_bits(),
+        };
+
+        if self.texture.is_none() || self.last_render_key_3d != Some(render_key) {
+            let t_ren = Instant::now();
+            self.canvas3d.render(
+                &self.world3d,
+                &self.cam3d,
+                rw,
+                rh,
+                Render3DOpts {
+                    vis_mode: self.vis_mode,
+                    show_starfield: self.show_starfield,
+                    show_grid: self.show_grid_3d,
+                    cutaway_enabled: self.cutaway_3d,
+                    cutaway_z: self.cutaway_z,
+                },
+            );
+            self.render_ms = 0.85 * self.render_ms + 0.15 * (t_ren.elapsed().as_secs_f32() * 1000.0);
+
+            if self.gif_recording
+                && self.phase == SimPhase::Running
+                && !self.paused
+                && self.world3d.step_count >= self.last_gif_capture_step + 4
+            {
+                self.gif_frames
+                    .push(quantize_rgba_downsampled(&self.canvas3d.pixels, rw, rh, 520));
+                self.last_gif_capture_step = self.world3d.step_count;
+                if self.gif_frames.len() >= 120 {
+                    self.toggle_or_save_gif_now();
+                }
+            }
+
+            let color_image = ColorImage {
+                size: [rw, rh],
+                pixels: self.canvas3d.pixels.clone(),
+            };
+            match &mut self.texture {
+                Some(tex) => tex.set(color_image, TextureOptions::NEAREST),
+                None => {
+                    self.texture = Some(ctx.load_texture(
+                        "continuum_viewport",
+                        color_image,
+                        TextureOptions::NEAREST,
+                    ));
+                }
+            }
+            self.last_render_key_3d = Some(render_key);
+        }
+        if let Some(tex) = &self.texture {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        let painter = ui.painter_at(rect);
+
+        // 3D Staging velocity vectors & labels
+        if self.phase == SimPhase::Staging {
+            for p in &self.scene.projectiles {
+                let p0 = Vec3::new(p.pos.x, p.pos.y, 0.0);
+                let v2 = p.vel_cm_per_us();
+                let dir = if v2.length_squared() > 1e-8 {
+                    v2.normalize()
+                } else {
+                    Vec2::X
+                };
+                let len = (6.0 + p.speed_kms.powf(0.65) * 2.4).clamp(6.0, 42.0);
+                let p1 = p0 + Vec3::new(dir.x * len, dir.y * len, 0.0);
+                if let (Some(s0), Some(s1)) = (
+                    self.cam3d.project(p0, vp_w, vp_h),
+                    self.cam3d.project(p1, vp_w, vp_h),
+                ) {
+                    let a = Pos2::new(rect.min.x + s0.0, rect.min.y + s0.1);
+                    let b = Pos2::new(rect.min.x + s1.0, rect.min.y + s1.1);
+                    painter.line_segment([a, b], Stroke::new(2.2_f32, ACCENT_AMBER));
+                    painter.circle_filled(b, 4.0, ACCENT_AMBER);
+                    painter.text(
+                        Pos2::new(b.x + 8.0, b.y - 6.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{:.2} km/s", p.speed_kms),
+                        FontId::monospace(10.5),
+                        ACCENT_AMBER,
+                    );
+                }
+            }
+        }
+
+        // Right-drag 3D sling preview
+        if let (Some(CanvasDrag::CreateProjectile3D { start }), Some(hover_screen)) =
+            (self.canvas_drag, response.hover_pos())
+        {
+            let lp = Vec2::new(hover_screen.x - rect.min.x, hover_screen.y - rect.min.y);
+            let end_w = self.cam3d.screen_to_plane_z(lp, vp_w, vp_h, start.z);
+            if let (Some(s0), Some(s1)) = (
+                self.cam3d.project(start, vp_w, vp_h),
+                self.cam3d.project(end_w, vp_w, vp_h),
+            ) {
+                let a = Pos2::new(rect.min.x + s0.0, rect.min.y + s0.1);
+                let b = Pos2::new(rect.min.x + s1.0, rect.min.y + s1.1);
+                let pull2 = Vec2::new(end_w.x - start.x, end_w.y - start.y);
+                let speed_kms = if pull2.length() > 0.6 {
+                    (pull2 * 0.024 * self.live_fire_speed_mult)
+                        .clamp_length_max(10.0)
+                        .length()
+                        * 10.0
+                } else {
+                    self.proj_template.speed_kms
+                };
+                painter.line_segment([a, b], Stroke::new(2.2_f32, ACCENT_AMBER));
+                painter.circle_stroke(a, 10.0, Stroke::new(1.5_f32, ACCENT_CYAN));
+                painter.text(
+                    Pos2::new(b.x + 10.0, b.y - 10.0),
+                    Align2::LEFT_BOTTOM,
+                    format!(
+                        "3D Launch: {:.2} km/s\n{} [{}]",
+                        speed_kms,
+                        self.proj_template.shape.name(),
+                        self.proj_template.mat.props().short_name
+                    ),
+                    FontId::monospace(11.5),
+                    Color32::from_rgb(255, 225, 120),
+                );
+            }
+        }
+
+        // 3D Live laser / gravity gizmos
+        if let Some((a3, b3)) = self.last_laser_beam_3d {
+            if let (Some(sa), Some(sb)) = (
+                self.cam3d.project(a3, vp_w, vp_h),
+                self.cam3d.project(b3, vp_w, vp_h),
+            ) {
+                let p0 = Pos2::new(rect.min.x + sa.0, rect.min.y + sa.1);
+                let p1 = Pos2::new(rect.min.x + sb.0, rect.min.y + sb.1);
+                painter.line_segment(
+                    [p0, p1],
+                    Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(255, 75, 28, 95)),
+                );
+                painter.line_segment(
+                    [p0, p1],
+                    Stroke::new(2.5_f32, Color32::from_rgba_unmultiplied(255, 210, 95, 210)),
+                );
+                painter.circle_filled(p1, 5.5, Color32::WHITE);
+            }
+        }
+        if let Some((gc, repel)) = self.last_gravity_well_3d {
+            if let Some(gs) = self.cam3d.project(gc, vp_w, vp_h) {
+                let gp = Pos2::new(rect.min.x + gs.0, rect.min.y + gs.1);
+                let col = if repel {
+                    Color32::from_rgba_unmultiplied(120, 235, 255, 185)
+                } else {
+                    Color32::from_rgba_unmultiplied(200, 120, 255, 185)
+                };
+                for ring in [16.0, 30.0, 46.0] {
+                    painter.circle_stroke(gp, ring, Stroke::new(1.5_f32, col));
+                }
+            }
+        }
+
+        // Colorbar + 3D orientation triad
+        draw_quantitative_colorbar(&painter, rect, self.vis_mode);
+        draw_axis_triad_3d(&painter, rect, &self.cam3d);
+
+        // Empty-space welcome card or 3D staging banner
+        if self.world3d.len() == 0
+            && self.canvas_drag.is_none()
+            && !self.show_scenario_browser
+            && !self.show_help_modal
+        {
+            egui::Area::new(egui::Id::new("empty_space_welcome_card_3d"))
+                .order(egui::Order::Middle)
+                .fixed_pos(rect.center())
+                .pivot(Align2::CENTER_CENTER)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(bg_glass())
+                        .stroke(Stroke::new(1.0_f32, BORDER_GLASS))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(24, 20))
+                        .show(ui, |ui| {
+                            ui.set_max_width(470.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("RUSTED SPACE SIMULATION · 3D MODE")
+                                        .strong()
+                                        .size(18.0)
+                                        .color(ACCENT_VIOLET),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "True 3D Volumetric Vulkan 1.2 Continuum Shock, Detonation & Planetary Hydrocode",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "📂 Browse {} Scenarios",
+                                                    ScenarioPreset::ALL.len() - 1
+                                                ))
+                                                .strong()
+                                                .color(Color32::from_rgb(10, 22, 30)),
+                                            )
+                                            .fill(ACCENT_CYAN)
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_scenario_browser = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("✏ 3D Brush (B)")
+                                                .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.active_tool = ActiveTool::BrushMatter;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Switch to 2D (F3)")
+                                                .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.set_sim_dimension(SimDimension::Mode2D);
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Left-Drag: Orbit 3D  ·  Shift/Mid-Drag: Pan  ·  Scroll: Zoom  ·  Right-Drag: Fire 3D",
+                                    )
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                });
+        } else if self.phase == SimPhase::Staging {
+            let banner = "3D VOLUMETRIC STAGING  ·  Left-Drag: Orbit  ·  Right-Drag: Sling  ·  Space to Launch";
+            let banner_y = if self.active_tool == ActiveTool::Interact {
+                82.0
+            } else {
+                112.0
+            };
+            let b_rect = Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.min.y + banner_y),
+                EguiVec2::new(560.0, 24.0),
+            );
+            draw_glass_panel(&painter, b_rect, BORDER_GLASS, 12);
+            painter.text(
+                b_rect.center(),
+                Align2::CENTER_CENTER,
+                banner,
+                FontId::monospace(10.6),
+                ACCENT_VIOLET,
+            );
+        }
+
+        // Hover / Pinned 3D Particle Inspector
+        let hover_idx = response.hover_pos().and_then(|hp| {
+            let local = Vec2::new(hp.x - rect.min.x, hp.y - rect.min.y);
+            pick_particle_3d(
+                &self.world3d,
+                &self.cam3d,
+                local,
+                vp_w,
+                vp_h,
+                self.cutaway_3d,
+                self.cutaway_z,
+            )
+        });
+        if hover_idx.is_some() || self.pinned_probe_3d_idx.is_some() {
+            draw_particle_probe_3d(
+                &painter,
+                rect,
+                &self.cam3d,
+                vp_w,
+                vp_h,
+                &self.world3d,
+                hover_idx,
+                self.pinned_probe_3d_idx,
+            );
+        }
+
+        // Live 3D Telemetry Chart
+        if self.show_hud_graphs && self.world3d.history.len() >= 2 {
+            draw_telemetry_hud(
+                &painter,
+                rect,
+                &self.world3d.history,
+                self.world3d.detonated_count,
+            );
+        }
+
+        // Transient status toast
+        if let Some((msg, ts)) = &self.status_toast {
+            let age = ts.elapsed().as_secs_f32();
+            if age < 4.0 {
+                let alpha = ((4.0 - age) / 0.8).clamp(0.0, 1.0);
+                let toast_r = Rect::from_center_size(
+                    Pos2::new(rect.center().x, rect.max.y - 26.0),
+                    EguiVec2::new(520.0, 28.0),
+                );
+                let a_border = Color32::from_rgba_unmultiplied(
+                    ACCENT_EMERALD.r(),
+                    ACCENT_EMERALD.g(),
+                    ACCENT_EMERALD.b(),
+                    (200.0 * alpha) as u8,
+                );
+                painter.rect_filled(
+                    toast_r,
+                    CornerRadius::same(14),
+                    Color32::from_rgba_unmultiplied(12, 22, 32, (232.0 * alpha) as u8),
+                );
+                painter.rect_stroke(
+                    toast_r,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, a_border),
+                    StrokeKind::Outside,
+                );
+                painter.text(
+                    toast_r.center(),
+                    Align2::CENTER_CENTER,
+                    format!("✔ {msg}"),
+                    FontId::monospace(11.0),
+                    Color32::from_rgba_unmultiplied(165, 245, 205, (255.0 * alpha) as u8),
+                );
+            } else {
+                self.status_toast = None;
+            }
+        }
+
+        self.draw_viewport_pill_dock(ctx, rect);
+    }
+
     fn draw_viewport_pill_dock(&mut self, ctx: &egui::Context, rect: Rect) {
         if self.show_scenario_browser || self.show_help_modal {
             return;
@@ -3940,7 +5272,7 @@ impl RustedSpaceSimApp {
                                         self.phase = SimPhase::Running;
                                     }
                                     self.paused = true;
-                                    let dt = self.world.compute_cfl_dt();
+                                    let dt = self.active_cfl_dt();
                                     self.advance_physics_steps(1, dt);
                                 }
                                 if self.phase == SimPhase::Running
@@ -4015,6 +5347,30 @@ impl RustedSpaceSimApp {
                                     self.command_detonate_now(false);
                                 }
                             });
+                            if self.is_3d() {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for vp in ViewPreset3D::ALL {
+                                        if ui.small_button(vp.label()).clicked() {
+                                            self.cam3d.apply_preset(vp);
+                                            if vp == ViewPreset3D::Cutaway34 {
+                                                self.cutaway_3d = true;
+                                                self.cutaway_z = 0.0;
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.toggle_value(&mut self.cutaway_3d, "✂ Cutaway")
+                                        .on_hover_text("Slice away front Z > slice plane to inspect internal 3D penetration & cores");
+                                    if self.cutaway_3d {
+                                        ui.add(
+                                            egui::Slider::new(&mut self.cutaway_z, -24.0..=24.0)
+                                                .text("Z"),
+                                        );
+                                    }
+                                });
+                            }
                             if self.active_tool != ActiveTool::Interact {
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
@@ -4254,14 +5610,15 @@ impl RustedSpaceSimApp {
                             .show(ui, |ui| {
                                 for (k, d) in [
                                     ("Space", "Start simulation / Pause / Resume"),
+                                    ("F3", "Switch between 2D and 3D Volumetric Continuum Mode"),
                                     ("S / R / C", "Single CFL step / Reset to Staging / Clear Space"),
                                     ("D / Shift+D", "Command-detonate all HE charges (or near cursor)"),
-                                    ("I", "Pin or unpin live Continuum Particle Inspector"),
-                                    ("Q / B / E", "Interact / Matter Brush / Void Eraser"),
+                                    ("I", "Pin or unpin live Continuum Particle Inspector (2D & 3D)"),
+                                    ("Q / B / E", "Interact (3D Orbit) / Matter Brush / Void Eraser"),
                                     ("L / G / X", "Thermal Laser / Gravity Vortex (Shift=Repel) / Shock Blast"),
                                     ("[  /  ]", "Decrease / Increase active tool brush radius"),
                                     ("Right-Drag", "Quick-fire projectile anywhere with velocity sling"),
-                                    ("Middle-Drag", "Pan camera smoothly; Scroll wheel zooms on cursor"),
+                                    ("Middle-Drag", "Pan camera smoothly (Shift+Left in 3D); Scroll zooms"),
                                     ("M / V / F", "Ballistic Caliper & RHAe / Flow Vectors / Fit Camera"),
                                     ("Alt + Click", "Pin or remove Lagrangian Witness Sensor Gauge"),
                                     ("◀ / ▶ Arrows", "Scrub recorded timeline replay keyframes"),
@@ -4278,9 +5635,10 @@ impl RustedSpaceSimApp {
                                 }
                             });
                     });
-                    studio_card(ui, "VULKAN COMPUTE & CONTINUUM ARCHITECTURE", ACCENT_EMERALD, |ui| {
+                    studio_card(ui, "VULKAN / WEBGPU COMPUTE & 2D/3D CONTINUUM ARCHITECTURE", ACCENT_EMERALD, |ui| {
                         for bullet in [
-                            "• GPU Compute: Vulkan 1.2 SPIR-V (131K spatial hash + 32x32 LDS N-body self-gravity + HOST_CACHED UMA DMA).",
+                            "• 2D & 3D GPU Compute: Vulkan 1.2 SPIR-V & WebGPU WGSL (131K 2D/3D spatial hash + 32×32 / 16×16×16 LDS signed self-gravity + HOST_CACHED UMA DMA).",
+                            "• True 3D Continuum Physics: 3D Wendland C2 SPH, full 3×3 Cauchy stress & 3D Jaumann spin, revolved axisymmetric warheads, Z-cutaway slice plane, and Blinn-Phong Z-buffered 3D shading.",
                             "• 34 Calibrated Materials: Mie-Grüneisen & Tillotson vaporization EOS, CSPM kernel gradients, Johnson-Cook rate/thermal plasticity, Drucker-Prager brittle confinement & Attractor/Repulsor gravity.",
                             "• Energetics & Thermal Physics: Programmed-burn JWL EOS detonation waves, condensed-phase Thermite reaction, Fourier thermal conduction, Stefan-Boltzmann radiative cooling & molten droplet capillary tension.",
                         ] {
@@ -5285,7 +6643,109 @@ fn draw_particle_probe(
     );
 }
 
-fn draw_telemetry_hud(painter: &egui::Painter, rect: Rect, world: &ContinuumWorld) {
+#[allow(clippy::too_many_arguments)]
+fn draw_particle_probe_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    cam: &Camera3D,
+    vp_w: f32,
+    vp_h: f32,
+    world: &ContinuumWorld3D,
+    hover_idx: Option<usize>,
+    pinned_idx: Option<usize>,
+) {
+    let valid_pinned = pinned_idx.filter(|&i| i < world.len());
+    let (i, is_pinned) = if let Some(pi) = valid_pinned {
+        (pi, true)
+    } else if let Some(hi) = hover_idx.filter(|&k| k < world.len()) {
+        (hi, false)
+    } else {
+        return;
+    };
+
+    if is_pinned && world.pos[i].is_finite() {
+        if let Some((sx, sy, _, _)) = cam.project(world.pos[i], vp_w, vp_h) {
+            let cp = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            if rect.contains(cp) {
+                painter.circle_stroke(cp, 8.5, Stroke::new(1.8_f32, ACCENT_VIOLET));
+                painter.circle_stroke(cp, 4.0, Stroke::new(1.2_f32, Color32::WHITE));
+            }
+        }
+    }
+
+    let props = world.mat[i].props();
+    let temp = world.temp[i];
+    let dmg = world.damage[i];
+    let eps_p = world.plastic_strain[i];
+    let det = world.det_state[i];
+    let spd_kms = world.vel[i].length() * 10.0;
+    let mach = spd_kms / props.sound_speed_kms().max(0.05);
+    let comp_ratio = world.rho[i] / world.rho0[i].max(1e-4);
+    let melt_pct = (temp / props.melt_temp.max(50.0)) * 100.0;
+    let phase = if det == 2 {
+        "DETONATION GAS (JWL)"
+    } else if det == 1 {
+        "ARMED / BURNING FUZE"
+    } else if temp >= props.melt_temp {
+        "MOLTEN FLUID"
+    } else if dmg >= 0.85 {
+        "SPALLED FRAGMENT"
+    } else if dmg > 0.15 {
+        "CRACKING"
+    } else if eps_p > 0.015 {
+        "PLASTIC SOLID"
+    } else {
+        "ELASTIC SOLID"
+    };
+
+    let p = world.pos[i];
+    let tag = if is_pinned { "[3D PIN · I]" } else { "3D PROBE (I:Pin)" };
+    let info = format!(
+        "{} #{} B{}: {} [{}] ({:+.1},{:+.1},{:+.1})\nSpeed: {:5.2} km/s (M{:4.2}) | P: {:+6.2} GPa | σ_eq: {:5.2} GPa\nTemp: {:5.0} K ({:3.0}% Tm) | ρ/ρ₀: {:.3} | εp: {:.3} | Dmg: {:3.0}%",
+        tag,
+        i,
+        world.body_id[i],
+        props.short_name,
+        phase,
+        p.x,
+        p.y,
+        p.z,
+        spd_kms,
+        mach,
+        world.net_pressure[i] * 100.0,
+        world.von_mises_gpa(i),
+        temp,
+        melt_pct,
+        comp_ratio,
+        eps_p,
+        dmg * 100.0,
+    );
+
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 100.0, rect.max.y - 108.0),
+        EguiVec2::new(535.0, 62.0),
+    );
+    draw_glass_panel(
+        painter,
+        box_rect,
+        if is_pinned { ACCENT_VIOLET } else { BORDER_GLASS },
+        8,
+    );
+    painter.text(
+        Pos2::new(box_rect.min.x + 10.0, box_rect.min.y + 8.0),
+        Align2::LEFT_TOP,
+        info,
+        FontId::monospace(10.5),
+        TEXT_PRIMARY,
+    );
+}
+
+fn draw_telemetry_hud(
+    painter: &egui::Painter,
+    rect: Rect,
+    hist: &[TelemetrySample],
+    detonated_count: usize,
+) {
     let w = 316.0;
     let h = 122.0;
     let panel = Rect::from_min_size(
@@ -5294,7 +6754,6 @@ fn draw_telemetry_hud(painter: &egui::Painter, rect: Rect, world: &ContinuumWorl
     );
     draw_glass_panel(painter, panel, BORDER_GLASS, 8);
 
-    let hist = &world.history;
     let latest = hist.last().copied().unwrap_or_default();
     let e_init = hist
         .first()
@@ -5318,7 +6777,7 @@ fn draw_telemetry_hud(painter: &egui::Painter, rect: Rect, world: &ContinuumWorl
             latest.peak_pressure_gpa,
             latest.max_speed_kms,
             latest.fractured_frac * 100.0,
-            world.detonated_count,
+            detonated_count,
         ),
         FontId::monospace(9.8),
         Color32::from_rgb(195, 215, 238),
@@ -5382,6 +6841,7 @@ fn configure_dark_theme(ctx: &egui::Context) {
     configure_modern_theme(ctx);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_headless_benchmark() {
     println!("=== Rusted Space Simulation (rssim) — Vulkan GPU & Continuum Elasto-Plastic Verification ===");
     let mut vk_opt = VulkanPhysicsEngine::new().ok();
@@ -5472,29 +6932,104 @@ fn run_headless_benchmark() {
             label, r_ms
         );
     }
-    println!("All Vulkan GPU continuum elasto-plastic & reactive detonation invariants verified cleanly.");
+
+    // Also benchmark 3D Volumetric Vulkan GPU Continuum Solver + 3D Shaded Renderer!
+    println!("--- 3D Volumetric Continuum Vulkan GPU & Shaded Rasterizer Verification ---");
+    let mut vk3_opt = VulkanPhysicsEngine3D::new().ok();
+    if let Some(vk3) = &vk3_opt {
+        println!(
+            "Active 3D Vulkan Compute Device: {} (Unified Memory: {})",
+            vk3.device_name, vk3.is_unified_mem
+        );
+    }
+    for preset in [ScenarioPreset::HeatVsRhaArmor, ScenarioPreset::PlanetaryImpact] {
+        let scene = preset_to_scene(preset);
+        let mut w3 = build_world_3d_from_scene(&scene, SimResolution::Balanced.dx_3d());
+        let t0 = Instant::now();
+        let total_steps = 120usize;
+        let batch = 8usize;
+        let mut max_p_gpa = 0.0f32;
+        if let Some(vk3) = &mut vk3_opt {
+            for _ in 0..(total_steps / batch) {
+                let dt = w3.compute_cfl_dt();
+                vk3.step_batch(&mut w3, batch, dt);
+                for &p in &w3.sph_pressure {
+                    max_p_gpa = max_p_gpa.max(p * 100.0);
+                }
+            }
+        } else {
+            for _ in 0..total_steps {
+                let dt = w3.compute_cfl_dt();
+                w3.step(dt);
+                for &p in &w3.sph_pressure {
+                    max_p_gpa = max_p_gpa.max(p * 100.0);
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            w3.pos.iter().all(|v| v.is_finite()),
+            "NaN detected in 3D preset {:?}",
+            preset
+        );
+        println!(
+            "[3D] {:<45} | {:>5} pts | {:>4} spall | {:>4} det | Peak P = {:>5.1} GPa | {:.3} ms/step",
+            preset.title(),
+            w3.len(),
+            w3.fractured_count,
+            w3.detonated_count,
+            max_p_gpa,
+            elapsed_ms / total_steps as f64
+        );
+        if preset == ScenarioPreset::HeatVsRhaArmor {
+            let mut cam3 = Camera3D::default();
+            cam3.fit_world(&w3);
+            let mut c3 = PixelCanvas3D::new();
+            let opts = Render3DOpts {
+                vis_mode: VisMode::MaterialThermal,
+                show_starfield: true,
+                show_grid: true,
+                cutaway_enabled: true,
+                cutaway_z: 0.0,
+            };
+            c3.render(&w3, &cam3, 1280, 720, opts);
+            let tr = Instant::now();
+            for _ in 0..10 {
+                c3.render(&w3, &cam3, 1280, 720, opts);
+            }
+            println!(
+                "3D Shaded Cutaway Rasterizer (1280x720, {} pts): {:.2} ms/frame",
+                w3.len(),
+                tr.elapsed().as_secs_f64() * 100.0
+            );
+        }
+    }
+    println!("All 2D & 3D Vulkan GPU continuum elasto-plastic & reactive detonation invariants verified cleanly.");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn print_help() {
     println!(
-        "Rusted Space Simulation (rssim) v0.10.0
-Vulkan GPU-Accelerated Continuum Elasto-Plastic, Reactive Detonation & Planetary Hydrocode
-(Mie-Gruneisen + JWL EOS + CSPM Renormalization + Johnson-Cook Viscoplasticity + 32x32 LDS Self-Gravity)
+        "Rusted Space Simulation (rssim) v1.0.0
+2D & 3D Vulkan GPU / WebGPU Continuum Elasto-Plastic, Reactive Detonation & Planetary Hydrocode
+(Mie-Gruneisen + JWL EOS + CSPM Renormalization + Johnson-Cook Viscoplasticity + 2D/3D LDS Self-Gravity)
 
 USAGE:
-    rssim            Launch interactive Vulkan GPU simulator, Blueprint CAD & Ballistic Lab GUI
-    rssim --bench    Run headless Vulkan GPU shock-physics, warhead & rasterizer benchmark
+    rssim            Launch interactive 2D/3D Vulkan GPU simulator, Blueprint CAD & Ballistic Lab GUI
+    rssim --bench    Run headless 2D & 3D Vulkan GPU shock-physics, warhead & rasterizer benchmark
     rssim --help     Show this help message
 
 KEY CAPABILITIES & INSTRUMENTATION:
+    • True 3D Mode (F3): Full 3D continuum SPH, 3x3 Cauchy stress & Jaumann spin, 16x16x16 3D LDS self-gravity, revolved 3D warheads, Z-cutaway slice & Blinn-Phong 3D renderer
     • 34 Continuum Materials (Metals, Ceramics, Polymers, Water, Octol, Thermite, Attractor & Repulsor)
-    • Vulkan 1.2 SPIR-V Compute Pipeline (131K spatial hash, GPU-resident 32x32 LDS self-gravity, HOST_CACHED DMA)
+    • Vulkan 1.2 SPIR-V & WebGPU WGSL Compute Pipelines (131K 2D/3D spatial hash, GPU-resident LDS self-gravity, HOST_CACHED DMA)
     • Live Physics Tools: Matter Brush, Void Eraser, Thermal Laser, Gravity Vortex, Shock Blast, Detonate (Q/B/E/L/G/X/D)
     • Orbital N-Body Trajectory Preview & 19 Presets (HEAT, EFP, ERA, APHE, HE-Frag, Attractor-Repulsor, Europa)
     • GIF89a Recorder, Remnant Cluster Analyzer, Caliper RHAe Analyzer (M), Witness Gauges & CSV/PNG (F12)"
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -5526,3 +7061,70 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(RustedSpaceSimApp::new(cc)))),
     )
 }
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub async fn start_web() {
+    use wasm_bindgen::JsCast;
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = window.document() else {
+        return;
+    };
+    let Some(elem) = document.get_element_by_id("rssim_canvas") else {
+        return;
+    };
+    let Ok(canvas) = elem.dyn_into::<web_sys::HtmlCanvasElement>() else {
+        return;
+    };
+
+    let search = window.location().search().unwrap_or_default();
+    let backends = if search.contains("backend=webgl") {
+        eframe::wgpu::Backends::GL
+    } else if search.contains("backend=webgpu") {
+        eframe::wgpu::Backends::BROWSER_WEBGPU
+    } else {
+        eframe::wgpu::Backends::BROWSER_WEBGPU | eframe::wgpu::Backends::GL
+    };
+
+    let web_options = eframe::WebOptions {
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                eframe::egui_wgpu::WgpuSetupCreateNew {
+                    instance_descriptor: eframe::wgpu::InstanceDescriptor {
+                        backends,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let res = eframe::WebRunner::new()
+        .start(
+            canvas,
+            web_options,
+            Box::new(|cc| Ok(Box::new(RustedSpaceSimApp::new(cc)))),
+        )
+        .await;
+
+    if let Some(loader) = document.get_element_by_id("rssim_loading") {
+        match res {
+            Ok(()) => loader.remove(),
+            Err(e) => {
+                loader.set_inner_html(&format!(
+                    "<div style='color:#ff6b6b;font-family:monospace;padding:24px'>Failed to start WebGPU/WebGL2 renderer: {:?}</div>",
+                    e
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

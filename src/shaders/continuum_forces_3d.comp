@@ -1,0 +1,479 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle3D {
+    vec4 pos_mass;   // x, y, z, mass
+    vec4 vel_rho;    // vx, vy, vz, rho
+    vec4 acc_rho0;   // ax, ay, az, rho0
+    vec4 xsph_e;     // xsph_x, xsph_y, xsph_z, energy
+    vec4 stress_a;   // s_xx, s_yy, s_xy, s_xz
+    vec4 stress_b;   // s_yz, sph_pressure, plastic_strain, damage
+    vec4 thermo_det; // temp, net_pressure, det_timer, det_age
+    vec4 grav_shock; // gx, gy, gz, shock_rate
+    uvec4 meta;      // mat_id, body_id, det_state, seed
+};
+
+struct Material {
+    vec4 eos;       // rho0, c0, hugoniot_s, gamma0
+    vec4 strength;  // shear_mod, yield_strength, hardening, pressure_hardening
+    vec4 fracture;  // spall_strength, fracture_strain, melt_temp, cv
+    vec4 energetic; // detonation_vel, detonation_energy, initiation_pressure, delay_us
+    vec4 flags;     // friction, is_energetic, is_ductile, youngs_mod
+    vec4 jwl_ab;    // jwl_a, jwl_b, jwl_r1, jwl_r2
+    vec4 jc_jwl;    // jwl_omega, jc_rate_c, thermal_m, poisson_nu
+    vec4 gravity;   // grav_charge_mult, pad, pad, pad
+};
+
+struct ForceOut3D {
+    vec4 acc_drho; // ax, ay, az, drho
+    vec4 xsph_de;  // xsph_x, xsph_y, xsph_z, de
+    vec4 gv_x;     // dvx_dx, dvx_dy, dvx_dz, shock_comp
+    vec4 gv_y;     // dvy_dx, dvy_dy, dvy_dz, symp_burn_dt
+    vec4 gv_z;     // dvz_dx, dvz_dy, dvz_dz, neighbors
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuf {
+    Particle3D particles[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
+    Material materials[34];
+};
+
+layout(std430, set = 0, binding = 2) buffer ScratchBuf {
+    ForceOut3D scratch[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer GridHeadBuf {
+    int grid_head[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer GridNextBuf {
+    int grid_next[];
+};
+
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
+layout(push_constant) uniform PushConsts {
+#endif
+    uint num_particles;
+    uint step_index;
+    float dt;
+    float dx;
+    float h;
+    float cutoff;
+    float grid_cell_size;
+    float down_gravity;
+    vec4 grav_min_span;
+    vec4 grav_extra;
+} pc;
+
+uint hash_cell_3d(int cx, int cy, int cz) {
+    uint ux = uint(cx) * 0x9E3779B1u;
+    uint uy = uint(cy) * 0x85EBCA77u;
+    uint uz = uint(cz) * 0xC2B2AE3Du;
+    uint hv = ux ^ (uy + 0x27D4EB2Fu + (ux << 6) + (ux >> 2));
+    hv ^= uz + 0x165667B1u + (hv << 5) + (hv >> 3);
+    return hv & 131071u;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.num_particles) {
+        return;
+    }
+
+    Particle3D pi_p = particles[i];
+    vec3 pi = pi_p.pos_mass.xyz;
+    float mass_i = pi_p.pos_mass.w;
+    vec3 vi = pi_p.vel_rho.xyz;
+    float rho_i = pi_p.vel_rho.w;
+    float rho0_i = pi_p.acc_rho0.w;
+    float temp_i = pi_p.thermo_det.x;
+    float press_i = pi_p.stress_b.y;
+    float dmg_i = clamp(pi_p.stress_b.w, 0.0, 1.0);
+    uint mat_i = min(pi_p.meta.x, 33u);
+    uint body_i = pi_p.meta.y;
+    uint det_i = pi_p.meta.z;
+
+    Material m_i = materials[mat_i];
+    float ci = m_i.eos.y;
+    float z_i = (det_i == 2u) ? (rho_i * 0.22) : (rho_i * ci);
+    float melt_i = (temp_i >= m_i.fracture.z)
+        ? 1.0
+        : clamp((temp_i - 300.0) / max(m_i.fracture.z - 300.0, 50.0), 0.0, 1.0);
+    float intact_i = (det_i == 2u) ? 0.0 : (1.0 - dmg_i) * (1.0 - melt_i * sqrt(melt_i));
+
+    float s_ixx = pi_p.stress_a.x * intact_i;
+    float s_iyy = pi_p.stress_a.y * intact_i;
+    float s_izz = -(s_ixx + s_iyy);
+    float s_ixy = pi_p.stress_a.z * intact_i;
+    float s_ixz = pi_p.stress_a.w * intact_i;
+    float s_iyz = pi_p.stress_b.x * intact_i;
+
+    float cutoff = pc.cutoff;
+    float cutoff_sq = cutoff * cutoff;
+    float cutoff3 = cutoff_sq * cutoff;
+    float h2 = pc.h * pc.h;
+    float pi_c = 3.14159265359;
+    float w_norm = 21.0 / (2.0 * pi_c * cutoff3);
+    float dw_norm = -210.0 / (pi_c * cutoff3 * cutoff);
+    float q_ref = clamp(pc.dx / cutoff, 0.05, 0.95);
+    float omq_ref = 1.0 - q_ref;
+    float w_ref = max(w_norm * omq_ref * omq_ref * omq_ref * omq_ref * (1.0 + 4.0 * q_ref), 1e-6);
+
+    float d_contact = 0.88 * pc.dx;
+    float d_hit = 1.05 * pc.dx;
+    float d_rubble = 1.12 * pc.dx;
+    float d_core = 0.94 * pc.dx;
+    float area_c = 0.94 * pc.dx * pc.dx;
+    bool grav_active = (dot(pi_p.grav_shock.xyz, pi_p.grav_shock.xyz) > 1e-12) || (abs(pc.down_gravity) > 1e-6);
+
+    int cx = int(floor(pi.x / pc.grid_cell_size));
+    int cy = int(floor(pi.y / pc.grid_cell_size));
+    int cz = int(floor(pi.z / pc.grid_cell_size));
+
+    vec3 acc_i = vec3(0.0, -pc.down_gravity, 0.0) + pi_p.grav_shock.xyz;
+    vec3 xsph = vec3(0.0);
+    float drho = 0.0;
+    float de = 0.0;
+    float shock_comp = 0.0;
+    float symp_burn_dt = 0.0;
+    vec3 gv_x = vec3(0.0);
+    vec3 gv_y = vec3(0.0);
+    vec3 gv_z = vec3(0.0);
+    float c_drho = 0.0;
+    vec3 c_gv_x = vec3(0.0);
+    vec3 c_gv_y = vec3(0.0);
+    vec3 c_gv_z = vec3(0.0);
+    float c_w_sum = 0.0;
+    vec3 m_diag = vec3(0.0);
+    uint neighbors = 0u;
+    bool can_symp = (m_i.flags.y > 0.5) && (det_i == 0u);
+    bool i_duc = m_i.flags.z > 0.5;
+
+    for (int dz_c = -1; dz_c <= 1; ++dz_c) {
+        for (int dy_c = -1; dy_c <= 1; ++dy_c) {
+            for (int dx_c = -1; dx_c <= 1; ++dx_c) {
+                uint bucket = hash_cell_3d(cx + dx_c, cy + dy_c, cz + dz_c);
+                int j_idx = grid_head[bucket];
+                int guard = 0;
+                while (j_idx >= 0 && guard < 384) {
+                    guard += 1;
+                    uint j = uint(j_idx);
+                    j_idx = grid_next[j];
+                    if (j == i) {
+                        continue;
+                    }
+
+                    vec4 pm_j = particles[j].pos_mass;
+                    vec3 xij = pi - pm_j.xyz;
+                    float r2 = dot(xij, xij);
+                    if (r2 >= cutoff_sq || r2 < 1e-10) {
+                        continue;
+                    }
+
+                    float r = sqrt(r2);
+                    vec3 nij = xij / r;
+                    vec4 vr_j = particles[j].vel_rho;
+                    vec3 vj = vr_j.xyz;
+                    vec3 vij = vi - vj;
+                    float rho_j = vr_j.w;
+                    float rho0_j = particles[j].acc_rho0.w;
+                    float mj = pm_j.w;
+                    vec4 sb_j = particles[j].stress_b;
+                    float press_j = sb_j.y;
+                    float dmg_j = clamp(sb_j.w, 0.0, 1.0);
+                    vec4 td_j = particles[j].thermo_det;
+                    float temp_j = td_j.x;
+                    uvec4 meta_j = particles[j].meta;
+                    uint mat_j = min(meta_j.x, 33u);
+                    uint body_j = meta_j.y;
+                    uint det_j = meta_j.z;
+                    Material m_j = materials[mat_j];
+
+                    if (can_symp) {
+                        if (det_j == 2u && td_j.w < 4.0 && r < 2.25 * pc.dx) {
+                            float arrival = max(r / max(m_i.energetic.x, 0.25), 0.015);
+                            if (symp_burn_dt == 0.0 || arrival < symp_burn_dt) {
+                                symp_burn_dt = arrival;
+                            }
+                        } else if (mat_i == 22u && body_i != body_j && det_j != 2u && r < 1.02 * pc.dx && length(vij) > 0.015) {
+                            symp_burn_dt = 0.015;
+                        }
+                    }
+
+                    float melt_j = (temp_j >= m_j.fracture.z)
+                        ? 1.0
+                        : clamp((temp_j - 300.0) / max(m_j.fracture.z - 300.0, 50.0), 0.0, 1.0);
+                    float intact_j = (det_j == 2u) ? 0.0 : (1.0 - dmg_j) * (1.0 - melt_j * sqrt(melt_j));
+                    float c_coh = (body_i == body_j && det_i != 2u && det_j != 2u) ? (intact_i * intact_j) : 0.0;
+
+                    // REGIME C: Non-bonded solid, shattered debris, or molten-solid contact
+                    if (c_coh <= 0.03 && det_i != 2u && det_j != 2u) {
+                        float vn_pre = dot(vij, nij);
+                        float d_pair = d_hit;
+                        if (body_i == body_j) {
+                            if (melt_i > 0.65 && melt_j > 0.65) {
+                                d_pair = 1.22 * pc.dx;
+                            } else if (grav_active && vn_pre < -1e-4) {
+                                d_pair = d_rubble;
+                            }
+                        }
+                        if (r >= d_pair) {
+                            continue;
+                        }
+                        neighbors += 1u;
+                        float z_j = rho_j * m_j.eos.y;
+                        float w_visc_i = z_j / max(z_i + z_j, 1e-5);
+                        float cbar = 0.5 * (ci + m_j.eos.y);
+                        float ramp = clamp((d_pair - r) / (0.09 * pc.dx), 0.0, 1.0);
+                        float vn = vn_pre;
+                        float v_close = max(-vn, 0.0);
+                        float z_sum = max(z_i + z_j, 1e-5);
+                        float z_eff = (z_i * z_j) / z_sum;
+                        float m_red = (mass_i * mj) / max(mass_i + mj, 1e-6);
+
+                        float p_i_pos = max(press_i, 0.0);
+                        float p_j_pos = max(press_j, 0.0);
+                        float p_eos_avg = (z_j * p_i_pos + z_i * p_j_pos) / z_sum;
+                        float p_riemann = max((z_j * p_i_pos + z_i * p_j_pos + z_i * z_j * (-vn)) / z_sum, 0.0);
+                        float p_quad = 0.0;
+                        if (v_close > 0.0) {
+                            float rho_red = (rho_i * rho_j) / max(rho_i + rho_j, 1e-5);
+                            float s_bar = 0.5 * (m_i.eos.z + m_j.eos.z);
+                            p_quad = 0.5 * rho_red * s_bar * v_close * v_close;
+                        }
+
+                        float f_eos_part = p_eos_avg * area_c * ramp;
+                        float f_visc_raw = (v_close > 0.0) ? ((z_eff * v_close + p_quad) * area_c * ramp) : 0.0;
+                        float f_visc_cap = 0.45 * m_red * v_close / max(pc.dt, 1e-4);
+                        float f_visc = min(f_visc_raw, f_visc_cap);
+                        float f_eos_used = (vn >= 0.0) ? (p_riemann * area_c * ramp) : f_eos_part;
+
+                        float solid_f = min(1.0 - melt_i, 1.0 - melt_j);
+                        float f_core = 0.0;
+                        if (r < d_core) {
+                            float ov_c = (d_core - r) / d_core;
+                            float k_i = rho0_i * ci * ci;
+                            float k_j = rho0_j * m_j.eos.y * m_j.eos.y;
+                            float k_eff = (2.0 * k_i * k_j) / max(k_i + k_j, 1e-5);
+                            f_core = k_eff * (0.28 + 0.50 * solid_f) * ov_c * ov_c * area_c;
+                        }
+
+                        float f_n_raw = f_eos_used + f_visc + f_core;
+                        float f_n_cap = m_red * (1.25 * v_close + 0.45 * cbar) / max(pc.dt, 1e-4) + f_eos_part;
+                        float f_n = min(f_n_raw, f_n_cap);
+                        float a_n = f_n / max(mass_i, 1e-6);
+                        acc_i += nij * a_n;
+
+                        if (!grav_active || v_close > 0.022 || vn > 0.022) {
+                            de += w_visc_i * (-f_eos_used * vn + 0.5 * f_visc * v_close) / max(mass_i, 1e-6);
+                        }
+                        if (((!grav_active && max(temp_i, temp_j) > 450.0) || (grav_active && max(temp_i, temp_j) > 1600.0)) && abs(temp_j - temp_i) > 80.0) {
+                            de += 2.2e-7 * ramp * (temp_j - temp_i) * (mj / max(mass_i + mj, 1e-6));
+                        }
+                        if (body_i == body_j && melt_i > 0.75 && melt_j > 0.75 && r > 0.98 * pc.dx && r < 1.22 * pc.dx) {
+                            float phase_liq = sin(pi_c * (r - 0.98 * pc.dx) / (0.24 * pc.dx));
+                            float m_pair_liq = (2.0 * mj) / max(mass_i + mj, 1e-6);
+                            acc_i -= nij * (0.0014 * cbar * cbar / max(pc.dx, 0.05)) * phase_liq * m_pair_liq;
+                        }
+
+                        c_w_sum += ramp;
+                        if (grav_active) {
+                            c_drho += rho_i * w_visc_i * (-vn / pc.dx) * ramp;
+                        }
+                        if (v_close > 0.0) {
+                            if (!grav_active) {
+                                c_drho += rho_i * w_visc_i * (v_close / pc.dx) * ramp;
+                            }
+                            shock_comp += (v_close / max(cbar, 0.05)) * ramp;
+                            float g_c = -(w_visc_i * v_close / pc.dx) * ramp;
+                            c_gv_x += nij * (nij.x * g_c);
+                            c_gv_y += nij * (nij.y * g_c);
+                            c_gv_z += nij * (nij.z * g_c);
+                        }
+
+                        vec3 vt = vij - nij * vn;
+                        float vt_len = length(vt);
+                        if (vt_len > 1e-5 && f_n > 0.0 && solid_f > 0.05) {
+                            float mu_f = 0.5 * (m_i.flags.x + m_j.flags.x) * solid_f;
+                            float a_fric = min(mu_f * a_n, 0.30 * (2.0 * mj / max(mass_i + mj, 1e-6)) * vt_len / max(pc.dt, 1e-4));
+                            vec3 f_tan = -(vt / vt_len) * a_fric;
+                            acc_i += f_tan;
+                            de += 0.25 * a_fric * vt_len;
+                        }
+
+                        xsph += 0.03 * ramp * (mj / max(mass_i + mj, 1e-6)) * (vj - vi);
+                        continue;
+                    }
+
+                    // REGIME A (Coherent intact 3D solid) & REGIME B (3D detonation gas fluid)
+                    neighbors += 1u;
+                    float q = r / cutoff;
+                    float omq = 1.0 - q;
+                    float omq3 = omq * omq * omq;
+                    float w = w_norm * omq3 * omq * (1.0 + 4.0 * q);
+                    float dw_dr = dw_norm * q * omq3;
+                    vec3 grad_w = nij * dw_dr;
+
+                    float z_j = (det_j == 2u) ? (rho_j * 0.22) : (rho_j * m_j.eos.y);
+                    float w_visc_i = z_j / max(z_i + z_j, 1e-5);
+                    float coh_gate = (c_coh > 0.03 && r > d_hit) ? clamp((c_coh - 0.03) / 0.32, 0.0, 1.0) : 1.0;
+
+                    float rho_vol_j = (det_j == 2u) ? max(rho_j, 0.35 * rho0_j) : rho_j;
+                    float vol_j = (mj / max(rho_vol_j, 1e-5)) * coh_gate;
+                    float vij_dot_gradw = dot(vij, grad_w);
+                    float gas_solid_comp = (det_i != 2u && det_j == 2u) ? min(2.0 * w_visc_i, 1.0) : 1.0;
+                    drho += gas_solid_comp * rho_i * vol_j * vij_dot_gradw;
+
+                    float cbar = 0.5 * (ci + m_j.eos.y);
+                    if (det_i == det_j && mat_i == mat_j) {
+                        float comp_diff = (rho_j / max(rho0_j, 1e-4)) - (rho_i / max(rho0_i, 1e-4));
+                        float pos_kf = (r * (-dw_dr)) / (r2 + 0.01 * h2);
+                        drho += 0.12 * pc.h * cbar * rho0_i * vol_j * 2.0 * comp_diff * pos_kf;
+                    }
+
+                    float vij_dot_xij = dot(vij, xij);
+                    float p_visc = 0.0;
+                    if (vij_dot_xij < 0.0) {
+                        float mu_v = (pc.h * vij_dot_xij) / (r2 + 0.01 * h2);
+                        float rho_harm = (2.0 * rho_i * rho_j) / max(rho_i + rho_j, 1e-4);
+                        p_visc = max(rho_harm * (-1.05 * cbar * mu_v + 2.00 * mu_v * mu_v), 0.0);
+                        shock_comp += (-mu_v) * vol_j * w * cutoff;
+                    }
+
+                    if (c_coh > 0.03) {
+                        vec3 vji = vj - vi;
+                        float w_g = vol_j * c_coh;
+                        gv_x += grad_w * (vji.x * w_g);
+                        gv_y += grad_w * (vji.y * w_g);
+                        gv_z += grad_w * (vji.z * w_g);
+                        m_diag += (-xij) * grad_w * w_g;
+
+                        vec4 sa_j = particles[j].stress_a;
+                        float s_jxx = sa_j.x * intact_j;
+                        float s_jyy = sa_j.y * intact_j;
+                        float s_jzz = -(s_jxx + s_jyy);
+                        float s_jxy = sa_j.z * intact_j;
+                        float s_jxz = sa_j.w * intact_j;
+                        float s_jyz = sb_j.x * intact_j;
+
+                        float sig_xx_i = -press_i + s_ixx;
+                        float sig_yy_i = -press_i + s_iyy;
+                        float sig_zz_i = -press_i + s_izz;
+                        float sig_xx_j = -press_j + s_jxx;
+                        float sig_yy_j = -press_j + s_jyy;
+                        float sig_zz_j = -press_j + s_jzz;
+
+                        float inv_rho_i = 1.0 / max(rho_i, 1e-5);
+                        float tens_sig_i = max(max(sig_xx_i, max(sig_yy_i, sig_zz_i)), 0.0);
+                        float tens_sig_j = max(max(sig_xx_j, max(sig_yy_j, sig_zz_j)), 0.0);
+                        float fij = clamp(w / w_ref, 0.0, 1.25);
+                        float r_art_sig = 0.30 * (tens_sig_i + tens_sig_j) * (fij * fij * fij * fij);
+
+                        float t_xx = sig_xx_i + sig_xx_j - r_art_sig - p_visc;
+                        float t_yy = sig_yy_i + sig_yy_j - r_art_sig - p_visc;
+                        float t_zz = sig_zz_i + sig_zz_j - r_art_sig - p_visc;
+                        float t_xy = s_ixy + s_jxy;
+                        float t_xz = s_ixz + s_jxz;
+                        float t_yz = s_iyz + s_jyz;
+
+                        vec3 f_stress = vec3(
+                            t_xx * grad_w.x + t_xy * grad_w.y + t_xz * grad_w.z,
+                            t_xy * grad_w.x + t_yy * grad_w.y + t_yz * grad_w.z,
+                            t_xz * grad_w.x + t_yz * grad_w.y + t_zz * grad_w.z
+                        );
+                        acc_i += (inv_rho_i * vol_j) * f_stress;
+                        de += inv_rho_i * vol_j * (max(press_i, 0.0) + w_visc_i * p_visc) * vij_dot_gradw;
+
+                        float v0_bar = 0.5 * (mass_i / max(rho0_i, 1e-4) + mj / max(rho0_j, 1e-4));
+                        float inv_mass_i = 1.0 / max(mass_i, 1e-6);
+                        bool j_duc = m_j.flags.z > 0.5;
+                        bool cross_bond = (i_duc && j_duc) || (m_i.flags.y < 0.5 && m_j.flags.y < 0.5 && (i_duc || j_duc));
+                        if (r < d_contact) {
+                            float ov = 1.0 - r / d_contact;
+                            float k_i = rho0_i * ci * ci;
+                            float k_j = rho0_j * m_j.eos.y * m_j.eos.y;
+                            float k_harm = (2.0 * k_i * k_j) / max(k_i + k_j, 1e-5);
+                            float f_rep = (1.15 * k_harm / d_contact) * ov * ov * v0_bar;
+                            acc_i += nij * (f_rep * inv_mass_i);
+                        } else if (cross_bond && r > 1.14 * pc.dx && r < 1.58 * pc.dx) {
+                            float phase_s = sin(pi_c * (r - 1.14 * pc.dx) / (0.44 * pc.dx));
+                            float y_coh = (i_duc && j_duc)
+                                ? (min(m_i.strength.y, m_j.strength.y) + 0.38 * min(m_i.fracture.x, m_j.fracture.x))
+                                : (0.38 * min(m_i.fracture.x, m_j.fracture.x));
+                            float f_coh = (1.10 * c_coh * y_coh / pc.dx) * phase_s * v0_bar * coh_gate;
+                            acc_i -= nij * (f_coh * inv_mass_i);
+                        }
+
+                        xsph += (0.065 * c_coh + 0.012) * vol_j * (vj - vi) * w;
+                    } else {
+                        float p_pos_i = max(press_i, 0.0);
+                        float p_pos_j = max(press_j, 0.0);
+                        float rho_vol_i = (det_i == 2u) ? max(rho_i, 0.35 * rho0_i) : max(rho_i, 1e-5);
+                        float inv_rho_v_i = 1.0 / max(rho_vol_i, 1e-5);
+                        float refl_mult = 1.0;
+                        if ((det_i == 2u) != (det_j == 2u) && mat_i != 22u && mat_j != 22u) {
+                            float z_sol = (det_i == 2u) ? z_j : z_i;
+                            float z_g = (det_i == 2u) ? z_i : z_j;
+                            float refl = clamp(2.0 * z_sol / max(z_sol + z_g, 1e-5), 1.0, 2.0);
+                            refl_mult = 2.45 * refl;
+                        }
+                        acc_i -= (inv_rho_v_i * vol_j * (refl_mult * (p_pos_i + p_pos_j) + p_visc)) * grad_w;
+                        de += (1.0 / max(rho_i, 1e-5)) * vol_j * (p_pos_i + w_visc_i * p_visc) * vij_dot_gradw;
+
+                        if ((det_i == 2u) != (det_j == 2u) && r < 0.92 * pc.dx && mat_i != 22u && mat_j != 22u) {
+                            float v_close_g = max(-dot(vij, nij), 0.0);
+                            if (v_close_g > 0.0) {
+                                float ramp_g = clamp((0.92 * pc.dx - r) / (0.22 * pc.dx), 0.0, 1.0);
+                                float m_red_g = (mass_i * mj) / max(mass_i + mj, 1e-6);
+                                float rho_g = (det_i == 2u) ? rho_i : rho_j;
+                                float p_stag = 1.65 * rho_g * v_close_g * v_close_g + 0.5 * (p_pos_i + p_pos_j);
+                                float f_stag_raw = p_stag * area_c * ramp_g;
+                                float f_stag_cap = 1.25 * m_red_g * v_close_g / max(pc.dt, 1e-4);
+                                float f_stag = min(f_stag_raw, f_stag_cap);
+                                acc_i += nij * (f_stag / max(mass_i, 1e-6));
+                                de += w_visc_i * (0.06 * f_stag * v_close_g) / max(mass_i, 1e-6);
+                            }
+                        }
+
+                        xsph += 0.022 * vol_j * (vj - vi) * w;
+                    }
+                }
+            }
+        }
+    }
+
+    // Diagonal / trace-regularized 3D CSPM gradient renormalization
+    float tr_m = m_diag.x + m_diag.y + m_diag.z;
+    if (m_diag.x > 0.28 && m_diag.y > 0.28 && m_diag.z > 0.28) {
+        vec3 sc = clamp(vec3(1.0) / m_diag, vec3(0.5), vec3(2.2));
+        gv_x *= sc;
+        gv_y *= sc;
+        gv_z *= sc;
+    } else if (tr_m > 0.35) {
+        float sc = clamp(3.0 / tr_m, 1.0, 2.6);
+        gv_x *= sc;
+        gv_y *= sc;
+        gv_z *= sc;
+    }
+
+    if (c_w_sum > 0.0) {
+        float c_norm = 0.95 / max(c_w_sum, 1.0);
+        drho += c_drho * c_norm;
+        gv_x += c_gv_x * c_norm;
+        gv_y += c_gv_y * c_norm;
+        gv_z += c_gv_z * c_norm;
+    }
+
+    ForceOut3D fo;
+    fo.acc_drho = vec4(acc_i, drho);
+    fo.xsph_de = vec4(xsph, de);
+    fo.gv_x = vec4(gv_x, shock_comp);
+    fo.gv_y = vec4(gv_y, symp_burn_dt);
+    fo.gv_z = vec4(gv_z, float(neighbors));
+    scratch[i] = fo;
+}

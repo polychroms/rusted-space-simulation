@@ -1,0 +1,88 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle3D {
+    vec4 pos_mass;
+    vec4 vel_rho;
+    vec4 acc_rho0;
+    vec4 xsph_e;
+    vec4 stress_a;
+    vec4 stress_b;
+    vec4 thermo_det;
+    vec4 grav_shock;
+    uvec4 meta;
+};
+
+struct Material {
+    vec4 eos;
+    vec4 strength;
+    vec4 fracture;
+    vec4 energetic;
+    vec4 flags;
+    vec4 jwl_ab;
+    vec4 jc_jwl;
+    vec4 gravity;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuf {
+    Particle3D particles[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
+    Material materials[34];
+};
+
+layout(std430, set = 0, binding = 5) buffer GravGridBuf {
+    int grav_cells[];
+};
+
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
+layout(push_constant) uniform PushConsts {
+#endif
+    uint num_particles;
+    uint step_index;
+    float dt;
+    float dx;
+    float h;
+    float cutoff;
+    float grid_cell_size;
+    float down_gravity;
+    vec4 grav_min_span; // min_x, min_y, min_z, span
+    vec4 grav_extra;    // grav_g, pad, pad, pad
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.num_particles) {
+        return;
+    }
+
+    vec3 pos = particles[i].pos_mass.xyz;
+    float mass = particles[i].pos_mass.w;
+    if (mass <= 0.0) {
+        return;
+    }
+    uint mat_id = min(particles[i].meta.x, 33u);
+    float q_grav = materials[mat_id].gravity.x;
+    float qm_mag = abs(mass * q_grav);
+
+    float span = max(pc.grav_min_span.w, 1.0);
+    vec3 u = clamp((pos - pc.grav_min_span.xyz) / span, vec3(0.0), vec3(0.999999));
+    vec3 gf = u * 16.0;
+    ivec3 g = clamp(ivec3(floor(gf)), ivec3(0), ivec3(15));
+    uint grid_idx = uint((g.z * 16 + g.y) * 16 + g.x);
+    uint slot = grid_idx * 2u + ((q_grav < 0.0) ? 1u : 0u);
+
+    vec3 frac = clamp(gf - vec3(g), vec3(0.0), vec3(1.0));
+    int m_fp = int(clamp(round(qm_mag * 256.0), 0.0, 2000000.0));
+    if (m_fp > 0) {
+        uint b = slot * 4u;
+        atomicAdd(grav_cells[b], m_fp);
+        atomicAdd(grav_cells[b + 1u], int(round(float(m_fp) * frac.x)));
+        atomicAdd(grav_cells[b + 2u], int(round(float(m_fp) * frac.y)));
+        atomicAdd(grav_cells[b + 3u], int(round(float(m_fp) * frac.z)));
+    }
+}

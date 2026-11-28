@@ -3,12 +3,16 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 5) buffer GravGridBuf {
-    ivec4 grav_cells[];
+    int grav_cells[];
 };
 
 void main() {
     uint cid = gl_GlobalInvocationID.x;
     if (cid < 2048u) {
-        grav_cells[cid] = ivec4(0);
+        uint b = cid * 4u;
+        grav_cells[b] = 0;
+        grav_cells[b + 1u] = 0;
+        grav_cells[b + 2u] = 0;
+        grav_cells[b + 3u] = 0;
     }
 }

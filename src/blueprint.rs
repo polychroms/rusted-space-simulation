@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
-use std::fs;
 use std::path::PathBuf;
 
 use glam::Vec2;
 
 use crate::materials::MaterialId;
 use crate::physics::ContinuumWorld;
+use crate::platform::{list_text_items, save_text_item};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymmetryMode {
@@ -545,29 +545,7 @@ impl PixelBlueprint {
     }
 }
 
-pub fn blueprint_storage_dir(subfolder: &str) -> PathBuf {
-    #[cfg(windows)]
-    let root = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-        })
-        .join("rssim");
-    #[cfg(not(windows))]
-    let root = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local/share/rssim");
-    let base = root.join(subfolder);
-    let _ = fs::create_dir_all(&base);
-    base
-}
-
 pub fn save_blueprint_to_disk(subfolder: &str, bp: &PixelBlueprint) -> Result<PathBuf, String> {
-    let dir = blueprint_storage_dir(subfolder);
     let safe_name: String = bp
         .name
         .chars()
@@ -578,23 +556,14 @@ pub fn save_blueprint_to_disk(subfolder: &str, bp: &PixelBlueprint) -> Result<Pa
     } else {
         format!("{}.rsim", safe_name)
     };
-    let path = dir.join(file_name);
-    fs::write(&path, bp.serialize_text()).map_err(|e| e.to_string())?;
-    Ok(path)
+    save_text_item(subfolder, &file_name, &bp.serialize_text())
 }
 
 pub fn list_saved_blueprints(subfolder: &str) -> Vec<PixelBlueprint> {
-    let dir = blueprint_storage_dir(subfolder);
     let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path().extension().is_some_and(|e| e == "rsim") {
-                if let Ok(txt) = fs::read_to_string(entry.path()) {
-                    if let Some(bp) = PixelBlueprint::deserialize_text(&txt) {
-                        out.push(bp);
-                    }
-                }
-            }
+    for txt in list_text_items(subfolder, ".rsim") {
+        if let Some(bp) = PixelBlueprint::deserialize_text(&txt) {
+            out.push(bp);
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

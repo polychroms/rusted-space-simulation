@@ -2,9 +2,9 @@ use std::sync::OnceLock;
 
 use eframe::egui::Color32;
 use glam::Vec2;
-use rayon::prelude::*;
 
 use crate::materials::MaterialId;
+use crate::par::*;
 use crate::physics::ContinuumWorld;
 
 const MAX_FACETS: usize = 6;
@@ -94,7 +94,7 @@ fn crumb_templates() -> &'static [CrumbTemplate; 128] {
 }
 
 /// Precomputed seamless 256x256 2-octave turbulent fBm noise LUT: [n1_u8, billow_u8].
-fn plume_fbm_lut() -> &'static [[u8; 2]; 65_536] {
+pub(crate) fn plume_fbm_lut() -> &'static [[u8; 2]; 65_536] {
     static LUT: OnceLock<Vec<[u8; 2]>> = OnceLock::new();
     let v = LUT.get_or_init(|| {
         const GRID: i32 = 32;
@@ -207,7 +207,7 @@ impl Camera2D {
 }
 
 #[inline]
-fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub(crate) fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
     [
         a[0] + (b[0] - a[0]) * t,
@@ -218,7 +218,7 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// Physically inspired blackbody incandescence RGB (0..1+) for T > 920 K
 #[inline]
-fn blackbody_glow(temp_k: f32) -> ([f32; 3], f32) {
+pub(crate) fn blackbody_glow(temp_k: f32) -> ([f32; 3], f32) {
     if temp_k < 920.0 {
         return ([0.0, 0.0, 0.0], 0.0);
     }
@@ -238,7 +238,7 @@ fn blackbody_glow(temp_k: f32) -> ([f32; 3], f32) {
 
 /// Inferno / Ironbow colormap for scalar in [0, 1]
 #[inline]
-fn inferno_map(x: f32) -> [u8; 3] {
+pub(crate) fn inferno_map(x: f32) -> [u8; 3] {
     let t = x.clamp(0.0, 1.0);
     let c = if t < 0.25 {
         lerp_rgb([0.08, 0.06, 0.22], [0.48, 0.11, 0.43], t / 0.25)
@@ -258,7 +258,7 @@ fn inferno_map(x: f32) -> [u8; 3] {
 
 /// Turbo-like colormap for velocity in [0, 1]
 #[inline]
-fn turbo_map(x: f32) -> [u8; 3] {
+pub(crate) fn turbo_map(x: f32) -> [u8; 3] {
     let t = x.clamp(0.0, 1.0);
     let c = if t < 0.25 {
         lerp_rgb([0.14, 0.18, 0.48], [0.10, 0.68, 0.88], t / 0.25)
@@ -582,6 +582,7 @@ impl PixelCanvas {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn render(
         &mut self,
         world: &ContinuumWorld,

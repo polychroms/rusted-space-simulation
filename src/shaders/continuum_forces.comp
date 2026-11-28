@@ -39,7 +39,7 @@ layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
     Material materials[34];
 };
 
-layout(std430, set = 0, binding = 2) writeonly buffer ScratchBuf {
+layout(std430, set = 0, binding = 2) buffer ScratchBuf {
     ForceOut scratch[];
 };
 
@@ -51,7 +51,11 @@ layout(std430, set = 0, binding = 4) readonly buffer GridNextBuf {
     int grid_next[];
 };
 
+#ifdef WEBGPU
+layout(std140, set = 0, binding = 6) uniform PushConsts {
+#else
 layout(push_constant) uniform PushConsts {
+#endif
     uint num_particles;
     uint step_index;
     float dt;

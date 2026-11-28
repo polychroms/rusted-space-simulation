@@ -1,11 +1,11 @@
-use std::fs;
 use std::path::PathBuf;
 
 use glam::Vec2;
 
-use crate::blueprint::{blueprint_storage_dir, PixelBlueprint};
+use crate::blueprint::PixelBlueprint;
 use crate::materials::MaterialId;
 use crate::physics::ContinuumWorld;
+use crate::platform::{list_text_items, save_text_item};
 use crate::scenarios::{
     spawn_composite_plate, spawn_ellipse, spawn_hollow_ring, spawn_layered_disk,
     spawn_oriented_box, spawn_projectile_custom, spawn_triangle_wedge, ProjectileShape,
@@ -1552,7 +1552,7 @@ impl SceneSpec {
     }
 
     /// Integrate extended-body softened N-body trajectories with continuous swept shape-vs-shape collision.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
     pub fn predict_staging_trajectories(&self) -> Vec<TrajectoryTrace> {
         self.predict_staging_trajectories_with_dx(0.35)
     }
@@ -2095,7 +2095,6 @@ impl SceneSpec {
 }
 
 pub fn save_scene_to_disk(name: &str, scene: &SceneSpec) -> Result<PathBuf, String> {
-    let dir = blueprint_storage_dir("scenes");
     let safe_name: String = name
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -2105,23 +2104,14 @@ pub fn save_scene_to_disk(name: &str, scene: &SceneSpec) -> Result<PathBuf, Stri
     } else {
         format!("{}.rscene", safe_name)
     };
-    let path = dir.join(file_name);
-    fs::write(&path, scene.serialize_text(name)).map_err(|e| e.to_string())?;
-    Ok(path)
+    save_text_item("scenes", &file_name, &scene.serialize_text(name))
 }
 
 pub fn list_saved_scenes() -> Vec<(String, SceneSpec)> {
-    let dir = blueprint_storage_dir("scenes");
     let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path().extension().is_some_and(|e| e == "rscene") {
-                if let Ok(txt) = fs::read_to_string(entry.path()) {
-                    if let Some(pair) = SceneSpec::deserialize_text(&txt) {
-                        out.push(pair);
-                    }
-                }
-            }
+    for txt in list_text_items("scenes", ".rscene") {
+        if let Some(pair) = SceneSpec::deserialize_text(&txt) {
+            out.push(pair);
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
