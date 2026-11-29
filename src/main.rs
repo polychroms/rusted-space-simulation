@@ -8354,7 +8354,7 @@ fn run_headless_benchmark() {
 #[cfg(not(target_arch = "wasm32"))]
 fn print_help() {
     println!(
-        "Rusted Space Simulation (rssim) v1.0.0
+        "Rusted Space Simulation (rssim) v1.1.0
 2D & 3D Vulkan GPU / WebGPU Continuum Elasto-Plastic, Reactive Detonation & Planetary Hydrocode
 (Mie-Gruneisen + JWL EOS + CSPM Renormalization + Johnson-Cook Viscoplasticity + 2D/3D LDS Self-Gravity)
 
@@ -8365,6 +8365,7 @@ USAGE:
 
 KEY CAPABILITIES & INSTRUMENTATION:
     • True 3D Mode (F3): Full 3D continuum SPH, 3x3 Cauchy stress & Jaumann spin, 16x16x16 3D LDS self-gravity, revolved 3D warheads, Z-cutaway slice & Blinn-Phong 3D renderer
+    • Zero-Lag Baked Movable Playback & Video/HTML Export: Bake 2D/3D frames offline, freely orbit/pan/zoom/cutaway with zero physics lag, or export H.264 MP4, .rplay, & standalone Movable HTML5
     • 34 Continuum Materials (Metals, Ceramics, Polymers, Water, Octol, Thermite, Attractor & Repulsor)
     • Vulkan 1.2 SPIR-V & WebGPU WGSL Compute Pipelines (131K 2D/3D spatial hash, GPU-resident LDS self-gravity, HOST_CACHED DMA)
     • Live Physics Tools: Matter Brush, Void Eraser, Thermal Laser, Gravity Vortex, Shock Blast, Detonate (Q/B/E/L/G/X/D)
