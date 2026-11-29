@@ -277,7 +277,7 @@ pub(crate) fn turbo_map(x: f32) -> [u8; 3] {
 }
 
 #[inline]
-fn particle_color(world: &ContinuumWorld, i: usize, mode: VisMode) -> ([u8; 3], bool) {
+pub(crate) fn particle_color(world: &ContinuumWorld, i: usize, mode: VisMode) -> ([u8; 3], bool) {
     let props = world.mat[i].props();
     let temp = world.temp[i];
     let dmg = world.damage[i];

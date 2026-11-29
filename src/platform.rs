@@ -126,3 +126,29 @@ pub fn export_binary_asset(
         Ok(PathBuf::from(file_name))
     }
 }
+
+pub fn list_binary_files(subfolder: &str, ext_dot: &str) -> Vec<(String, PathBuf)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ext = ext_dot.trim_start_matches('.');
+        let dir = storage_dir(subfolder);
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == ext) {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        out.push((stem.to_string(), p));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (subfolder, ext_dot);
+        Vec::new()
+    }
+}

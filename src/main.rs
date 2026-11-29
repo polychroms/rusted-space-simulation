@@ -1,6 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod analysis;
+mod bake;
 mod blueprint;
 mod editor_ui;
 mod materials;
@@ -35,6 +36,12 @@ use crate::analysis::{
     draw_velocity_vectors, export_animated_gif, export_telemetry_csv, export_viewport_png,
     quantize_rgba_downsampled, GaugeBank, GaugeChannel, GifFrame, RemnantAnalysis,
     TimelineRecorder,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::bake::load_baked_rplay;
+use crate::bake::{
+    export_baked_mp4, export_movable_html, list_saved_rplays, save_baked_rplay, BakedAnimation,
+    BakedCanvas, Mp4Resolution,
 };
 use crate::blueprint::{BuiltinProjectileBp, BuiltinTargetBp};
 use crate::editor_ui::{BlueprintEditor, BlueprintEditorAction};
@@ -90,6 +97,7 @@ enum BuilderSubMode {
 enum SimPhase {
     Staging,
     Running,
+    BakedPlayback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +319,34 @@ struct ViewportRenderKey3D {
     cutaway_z_bits: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportRenderKeyBaked {
+    anim_id: u64,
+    frame_idx: usize,
+    is_3d: bool,
+    width: usize,
+    height: usize,
+    cam_bits: [u32; 6],
+    show_starfield: bool,
+    show_grid: bool,
+    cutaway_enabled: bool,
+    cutaway_z_bits: u32,
+}
+
+enum BakeWorld {
+    W2D(Box<ContinuumWorld>),
+    W3D(Box<ContinuumWorld3D>),
+}
+
+struct BakeJob {
+    world: BakeWorld,
+    anim: BakedAnimation,
+    total_frames: usize,
+    substeps_per_frame: usize,
+    auto_export_mp4: bool,
+    started_at: Instant,
+}
+
 struct RustedSpaceSimApp {
     sim_dim: SimDimension,
     tab: WorkspaceTab,
@@ -431,6 +467,22 @@ struct RustedSpaceSimApp {
     fps_smooth: f32,
     physics_ms: f32,
     render_ms: f32,
+
+    // Offline Pre-Render Baker, Zero-Lag Movable Area Playback & MP4/HTML Export
+    bake_frames: usize,
+    bake_substeps: usize,
+    bake_fps: u16,
+    mp4_res: Mp4Resolution,
+    bake_job: Option<BakeJob>,
+    baked_anim: Option<BakedAnimation>,
+    baked_anim_id: u64,
+    baked_canvas: BakedCanvas,
+    baked_frame_f: f32,
+    baked_playing: bool,
+    baked_loop: bool,
+    baked_speed: f32,
+    last_render_key_baked: Option<ViewportRenderKeyBaked>,
+    saved_rplays: Vec<(String, std::path::PathBuf)>,
 }
 
 impl RustedSpaceSimApp {
@@ -593,6 +645,20 @@ impl RustedSpaceSimApp {
             fps_smooth: 60.0,
             physics_ms: 0.0,
             render_ms: 0.0,
+            bake_frames: 120,
+            bake_substeps: 6,
+            bake_fps: 30,
+            mp4_res: Mp4Resolution::Hd720,
+            bake_job: None,
+            baked_anim: None,
+            baked_anim_id: 0,
+            baked_canvas: BakedCanvas::new(),
+            baked_frame_f: 0.0,
+            baked_playing: true,
+            baked_loop: true,
+            baked_speed: 1.0,
+            last_render_key_baked: None,
+            saved_rplays: list_saved_rplays(),
         }
     }
 
@@ -638,15 +704,17 @@ impl RustedSpaceSimApp {
     }
 
     fn set_sim_dimension(&mut self, dim: SimDimension) {
-        if self.sim_dim == dim {
+        if self.sim_dim == dim && self.phase != SimPhase::BakedPlayback {
             return;
         }
+        self.cancel_bake_job();
         self.sim_dim = dim;
         self.phase = SimPhase::Staging;
         self.paused = false;
         self.canvas_drag = None;
         self.last_render_key = None;
         self.last_render_key_3d = None;
+        self.last_render_key_baked = None;
         self.pinned_probe_idx = None;
         self.pinned_probe_3d_idx = None;
         self.last_laser_beam = None;
@@ -1090,12 +1158,25 @@ impl RustedSpaceSimApp {
     }
 
     fn export_png_now(&mut self) {
-        let (w, h, px) = if self.is_3d() {
+        let (w, h, px) = if self.phase == SimPhase::BakedPlayback {
+            (
+                self.baked_canvas.width,
+                self.baked_canvas.height,
+                &self.baked_canvas.pixels,
+            )
+        } else if self.is_3d() {
             (self.canvas3d.width, self.canvas3d.height, &self.canvas3d.pixels)
         } else {
             (self.canvas.width, self.canvas.height, &self.canvas.pixels)
         };
-        match export_viewport_png(self.preset.title(), w, h, px) {
+        let prefix = if self.phase == SimPhase::BakedPlayback {
+            self.baked_anim
+                .as_ref()
+                .map_or(self.preset.title(), |a| a.name.as_str())
+        } else {
+            self.preset.title()
+        };
+        match export_viewport_png(prefix, w, h, px) {
             Ok(path) => self.set_toast(format!("Saved PNG capture: {}", path.display())),
             Err(e) => self.set_toast(format!("PNG export failed: {e}")),
         }
@@ -1192,7 +1273,388 @@ impl RustedSpaceSimApp {
         }
     }
 
+    fn cancel_bake_job(&mut self) {
+        if self.bake_job.take().is_some() {
+            self.world.gpu_dirty = true;
+            self.world3d.gpu_dirty = true;
+        }
+    }
+
+    fn start_bake(&mut self, auto_export_mp4: bool) {
+        self.cancel_bake_job();
+        let is_3d = self.is_3d();
+        let (world, dx) = if is_3d {
+            let mut w3 = if self.phase == SimPhase::Running && self.world3d.len() > 0 {
+                let mut cloned = ContinuumWorld3D::new(self.world3d.dx);
+                cloned.self_gravity = self.world3d.self_gravity;
+                cloned.grav_g = self.world3d.grav_g;
+                cloned.down_gravity = self.world3d.down_gravity;
+                let snap = self.world3d.capture_snapshot();
+                cloned.restore_snapshot(&snap, false);
+                cloned
+            } else {
+                build_world_3d_from_scene(&self.scene, self.resolution.dx_3d())
+            };
+            if w3.len() == 0 {
+                self.set_toast("Add targets or projectiles before baking");
+                return;
+            }
+            w3.gpu_dirty = true;
+            let dx = w3.dx;
+            (BakeWorld::W3D(Box::new(w3)), dx)
+        } else {
+            let mut w2 = if self.phase == SimPhase::Running && self.world.len() > 0 {
+                let mut cloned = ContinuumWorld::new(self.world.dx);
+                cloned.self_gravity = self.world.self_gravity;
+                cloned.grav_g = self.world.grav_g;
+                cloned.down_gravity = self.world.down_gravity;
+                let snap = self.world.capture_snapshot();
+                cloned.restore_snapshot(&snap, false);
+                cloned
+            } else {
+                self.scene.build_world(self.resolution.dx())
+            };
+            if w2.len() == 0 {
+                self.set_toast("Add targets or projectiles before baking");
+                return;
+            }
+            w2.gpu_dirty = true;
+            let dx = w2.dx;
+            (BakeWorld::W2D(Box::new(w2)), dx)
+        };
+
+        let mut anim = BakedAnimation::new(
+            self.preset.title(),
+            is_3d,
+            dx,
+            self.bake_fps,
+            self.vis_mode,
+        );
+        match &world {
+            BakeWorld::W2D(w2) => anim.push_from_world_2d(w2),
+            BakeWorld::W3D(w3) => anim.push_from_world_3d(w3),
+        }
+
+        let total_frames = self.bake_frames.clamp(2, 600);
+        let substeps_per_frame = self.bake_substeps.clamp(1, 32);
+        if self.phase == SimPhase::Running {
+            self.paused = true;
+        }
+        self.bake_job = Some(BakeJob {
+            world,
+            anim,
+            total_frames,
+            substeps_per_frame,
+            auto_export_mp4,
+            started_at: Instant::now(),
+        });
+        self.set_toast(format!(
+            "Baking {} frames ({} substeps/f){}...",
+            total_frames,
+            substeps_per_frame,
+            if auto_export_mp4 { " -> MP4" } else { "" }
+        ));
+    }
+
+    fn tick_bake_job(&mut self) {
+        let Some(mut job) = self.bake_job.take() else {
+            return;
+        };
+        let budget = Instant::now();
+        while job.anim.frames.len() < job.total_frames {
+            let mut rem = job.substeps_per_frame;
+            match &mut job.world {
+                BakeWorld::W3D(w3) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let stepped_gpu = if self.use_vulkan_gpu {
+                        if let Some(vk3) = &mut self.vulkan_engine_3d {
+                            while rem > 0 {
+                                let chunk = rem.min(4);
+                                let dt = w3.compute_cfl_dt().max(0.00025);
+                                vk3.step_batch(w3, chunk, dt);
+                                rem -= chunk;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let stepped_gpu = false;
+                    if !stepped_gpu {
+                        w3.gpu_dirty = true;
+                        while rem > 0 {
+                            let chunk = rem.min(4);
+                            let dt = w3.compute_cfl_dt().max(0.00025);
+                            for _ in 0..chunk {
+                                w3.step(dt);
+                            }
+                            rem -= chunk;
+                        }
+                    }
+                    job.anim.push_from_world_3d(w3);
+                }
+                BakeWorld::W2D(w2) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let stepped_gpu = if self.use_vulkan_gpu {
+                        if let Some(vk) = &mut self.vulkan_engine {
+                            while rem > 0 {
+                                let chunk = rem.min(4);
+                                let dt = w2.compute_cfl_dt().max(0.00015);
+                                vk.step_batch(w2, chunk, dt);
+                                rem -= chunk;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let stepped_gpu = false;
+                    if !stepped_gpu {
+                        w2.gpu_dirty = true;
+                        while rem > 0 {
+                            let chunk = rem.min(4);
+                            let dt = w2.compute_cfl_dt().max(0.00015);
+                            for _ in 0..chunk {
+                                w2.step(dt);
+                            }
+                            rem -= chunk;
+                        }
+                    }
+                    job.anim.push_from_world_2d(w2);
+                }
+            }
+            if budget.elapsed().as_secs_f32() > 0.024 {
+                break;
+            }
+        }
+
+        if job.anim.frames.len() >= job.total_frames {
+            self.world.gpu_dirty = true;
+            self.world3d.gpu_dirty = true;
+            let elapsed = job.started_at.elapsed().as_secs_f32();
+            let n_frames = job.anim.frames.len();
+            let mem_mb = job.anim.approx_mem_mb();
+            let auto_mp4 = job.auto_export_mp4;
+            self.set_baked_animation(job.anim, true);
+            if auto_mp4 {
+                self.export_baked_mp4_now();
+            } else {
+                self.set_toast(format!(
+                    "Baked {n_frames} frames ({mem_mb:.1} MB) in {elapsed:.1}s — Zero-lag movable playback active"
+                ));
+            }
+        } else {
+            self.bake_job = Some(job);
+        }
+    }
+
+    fn set_baked_animation(&mut self, anim: BakedAnimation, enter_player: bool) {
+        self.baked_anim_id = self.baked_anim_id.wrapping_add(1);
+        self.baked_anim = Some(anim);
+        self.baked_frame_f = 0.0;
+        self.baked_playing = true;
+        self.last_render_key_baked = None;
+        if enter_player {
+            self.phase = SimPhase::BakedPlayback;
+            self.canvas_drag = None;
+            self.tab = WorkspaceTab::Simulation;
+        }
+    }
+
+    fn fit_camera_to_baked(&mut self) {
+        let Some(anim) = &self.baked_anim else {
+            return;
+        };
+        let (center, r_rms) = anim.bounds_center_radius();
+        if anim.is_3d {
+            self.cam3d.target = center;
+            self.cam3d.distance = (r_rms * 3.8).clamp(24.0, 420.0);
+        } else {
+            let vw = self.baked_canvas.width.max(self.canvas.width).max(800) as f32;
+            let vh = self.baked_canvas.height.max(self.canvas.height).max(600) as f32;
+            self.cam.center = Vec2::new(center.x, center.y);
+            self.cam.zoom = (vw.min(vh * 1.35) / (4.6 * r_rms)).clamp(0.35, 80.0);
+        }
+    }
+
+    fn enter_baked_playback(&mut self) {
+        if self.baked_anim.is_some() {
+            self.phase = SimPhase::BakedPlayback;
+            self.canvas_drag = None;
+            self.last_render_key_baked = None;
+            self.tab = WorkspaceTab::Simulation;
+        }
+    }
+
+    fn exit_baked_playback(&mut self) {
+        self.phase = if self.active_time_us() > 0.0 {
+            SimPhase::Running
+        } else {
+            SimPhase::Staging
+        };
+        if self.phase == SimPhase::Running {
+            self.paused = true;
+        }
+        self.canvas_drag = None;
+        self.last_render_key = None;
+        self.last_render_key_3d = None;
+    }
+
+    fn build_baked_from_timeline(&self) -> Option<BakedAnimation> {
+        if self.is_3d() {
+            if self.timeline3d.keyframes.len() < 2 {
+                return None;
+            }
+            let mut replay_w = ContinuumWorld3D::new(self.world3d.dx);
+            replay_w.self_gravity = self.world3d.self_gravity;
+            replay_w.grav_g = self.world3d.grav_g;
+            replay_w.down_gravity = self.world3d.down_gravity;
+            let mut anim = BakedAnimation::new(
+                self.preset.title(),
+                true,
+                self.world3d.dx,
+                self.bake_fps,
+                self.vis_mode,
+            );
+            for kf in &self.timeline3d.keyframes {
+                replay_w.restore_snapshot(kf, false);
+                anim.push_from_world_3d(&replay_w);
+            }
+            Some(anim)
+        } else {
+            if self.timeline.keyframes.len() < 2 {
+                return None;
+            }
+            let mut replay_w = ContinuumWorld::new(self.world.dx);
+            replay_w.self_gravity = self.world.self_gravity;
+            replay_w.grav_g = self.world.grav_g;
+            replay_w.down_gravity = self.world.down_gravity;
+            let mut anim = BakedAnimation::new(
+                self.preset.title(),
+                false,
+                self.world.dx,
+                self.bake_fps,
+                self.vis_mode,
+            );
+            for kf in &self.timeline.keyframes {
+                replay_w.restore_snapshot(kf, false);
+                anim.push_from_world_2d(&replay_w);
+            }
+            Some(anim)
+        }
+    }
+
+    fn export_baked_mp4_now(&mut self) {
+        let fallback = if self.baked_anim.is_none() {
+            self.build_baked_from_timeline()
+        } else {
+            None
+        };
+        let Some(anim) = self.baked_anim.as_ref().or(fallback.as_ref()) else {
+            self.set_toast("Bake frames first (or run simulation to record timeline)");
+            return;
+        };
+        let (vp_w, vp_h) = if self.phase == SimPhase::BakedPlayback && self.baked_canvas.width > 0 {
+            (self.baked_canvas.width, self.baked_canvas.height)
+        } else if anim.is_3d && self.canvas3d.width > 0 {
+            (self.canvas3d.width, self.canvas3d.height)
+        } else if self.canvas.width > 0 {
+            (self.canvas.width, self.canvas.height)
+        } else {
+            (1280, 720)
+        };
+        let (w, h) = self.mp4_res.dimensions(vp_w, vp_h);
+        let opts3d = Render3DOpts {
+            vis_mode: anim.vis_mode,
+            show_starfield: self.show_starfield,
+            show_grid: self.show_grid_3d,
+            cutaway_enabled: self.cutaway_3d,
+            cutaway_z: self.cutaway_z,
+        };
+        let n_frames = anim.frames.len();
+        let fps = anim.fps;
+        match export_baked_mp4(anim, &self.cam, &self.cam3d, opts3d, self.show_starfield, w, h, fps)
+        {
+            Ok(path) => self.set_toast(format!(
+                "Exported MP4 ({w}x{h}, {n_frames}f @ {fps}fps): {}",
+                path.display()
+            )),
+            Err(e) => self.set_toast(format!("MP4 export failed: {e}")),
+        }
+    }
+
+    fn save_baked_rplay_now(&mut self) {
+        let fallback = if self.baked_anim.is_none() {
+            self.build_baked_from_timeline()
+        } else {
+            None
+        };
+        let Some(anim) = self.baked_anim.as_ref().or(fallback.as_ref()) else {
+            self.set_toast("Bake frames first (or run simulation to record timeline)");
+            return;
+        };
+        let n_frames = anim.frames.len();
+        let res = save_baked_rplay(anim);
+        self.saved_rplays = list_saved_rplays();
+        match res {
+            Ok(path) => self.set_toast(format!(
+                "Saved Movable Replay ({n_frames}f): {}",
+                path.display()
+            )),
+            Err(e) => self.set_toast(format!("Replay save failed: {e}")),
+        }
+    }
+
+    fn export_movable_html_now(&mut self) {
+        let fallback = if self.baked_anim.is_none() {
+            self.build_baked_from_timeline()
+        } else {
+            None
+        };
+        let Some(anim) = self.baked_anim.as_ref().or(fallback.as_ref()) else {
+            self.set_toast("Bake frames first (or run simulation to record timeline)");
+            return;
+        };
+        let n_frames = anim.frames.len();
+        match export_movable_html(anim) {
+            Ok(path) => self.set_toast(format!(
+                "Exported Standalone Movable HTML ({n_frames}f): {}",
+                path.display()
+            )),
+            Err(e) => self.set_toast(format!("Movable HTML export failed: {e}")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_baked_rplay_now(&mut self, path: &std::path::Path) {
+        self.cancel_bake_job();
+        match load_baked_rplay(path) {
+            Ok(anim) => {
+                let n = anim.frames.len();
+                let mem = anim.approx_mem_mb();
+                let tag = if anim.is_3d { "3D" } else { "2D" };
+                let name = anim.name.clone();
+                self.set_baked_animation(anim, true);
+                self.fit_camera_to_baked();
+                self.set_toast(format!(
+                    "Loaded {tag} Movable Replay '{name}' ({n}f, {mem:.1} MB) — Zero-lag playback"
+                ));
+            }
+            Err(e) => self.set_toast(format!("Load .rplay failed: {e}")),
+        }
+    }
+
     fn fit_camera_to_world(&mut self) {
+        if self.phase == SimPhase::BakedPlayback {
+            self.fit_camera_to_baked();
+            return;
+        }
         if self.is_3d() {
             self.cam3d.fit_world(&self.world3d);
             return;
@@ -1380,6 +1842,7 @@ impl RustedSpaceSimApp {
     }
 
     fn load_preset(&mut self, preset: ScenarioPreset) {
+        self.cancel_bake_job();
         let next_scene = preset_to_scene(preset);
         if self.scene != next_scene {
             let snap = self.snapshot();
@@ -1442,6 +1905,11 @@ impl RustedSpaceSimApp {
     }
 
     fn start_simulation(&mut self) {
+        self.cancel_bake_job();
+        if self.phase == SimPhase::BakedPlayback {
+            self.baked_playing = !self.baked_playing;
+            return;
+        }
         if self.phase == SimPhase::Staging {
             self.rebuild_staging_world();
             self.phase = SimPhase::Running;
@@ -1460,6 +1928,7 @@ impl RustedSpaceSimApp {
     }
 
     fn reset_to_staging(&mut self) {
+        self.cancel_bake_job();
         self.phase = SimPhase::Staging;
         self.paused = false;
         self.canvas_drag = None;
@@ -1474,6 +1943,7 @@ impl RustedSpaceSimApp {
     }
 
     fn clear_scene(&mut self) {
+        self.cancel_bake_job();
         let empty = SceneSpec::empty();
         if self.scene != empty {
             let snap = self.snapshot();
@@ -1664,6 +2134,10 @@ impl RustedSpaceSimApp {
             if inp.key_pressed(Key::Escape) {
                 self.show_help_modal = false;
                 self.show_scenario_browser = false;
+                if self.bake_job.is_some() {
+                    self.cancel_bake_job();
+                    self.set_toast("Bake cancelled");
+                }
             }
             if inp.key_pressed(Key::F12) {
                 do_png = true;
@@ -1685,7 +2159,9 @@ impl RustedSpaceSimApp {
                 return;
             }
             if inp.key_pressed(Key::Space) {
-                if self.phase == SimPhase::Staging {
+                if self.phase == SimPhase::BakedPlayback {
+                    self.baked_playing = !self.baked_playing;
+                } else if self.phase == SimPhase::Staging {
                     if self.active_world_len() > 0 {
                         self.start_simulation();
                     }
@@ -1694,9 +2170,13 @@ impl RustedSpaceSimApp {
                 }
             }
             if inp.key_pressed(Key::R) && !cmd && !in_cad {
-                self.reset_to_staging();
+                if self.phase == SimPhase::BakedPlayback {
+                    self.exit_baked_playback();
+                } else {
+                    self.reset_to_staging();
+                }
             }
-            if inp.key_pressed(Key::S) && !cmd && !in_cad {
+            if inp.key_pressed(Key::S) && !cmd && !in_cad && self.phase != SimPhase::BakedPlayback {
                 if self.phase == SimPhase::Staging {
                     self.phase = SimPhase::Running;
                 }
@@ -1707,7 +2187,7 @@ impl RustedSpaceSimApp {
             if inp.key_pressed(Key::C) && !cmd && !in_cad {
                 self.clear_scene();
             }
-            if inp.key_pressed(Key::D) && !cmd && !in_cad {
+            if inp.key_pressed(Key::D) && !cmd && !in_cad && self.phase != SimPhase::BakedPlayback {
                 do_detonate = Some(inp.modifiers.shift);
             }
             if inp.key_pressed(Key::I) && !cmd && !in_cad {
@@ -1722,7 +2202,7 @@ impl RustedSpaceSimApp {
             if inp.key_pressed(Key::F) && !cmd && !in_cad {
                 self.fit_camera_to_world();
             }
-            if self.phase == SimPhase::Running && !in_cad {
+            if matches!(self.phase, SimPhase::Running | SimPhase::BakedPlayback) && !in_cad {
                 if inp.key_pressed(Key::ArrowLeft) {
                     scrub_delta = -1;
                 } else if inp.key_pressed(Key::ArrowRight) {
@@ -1868,7 +2348,17 @@ impl RustedSpaceSimApp {
             }
         }
         if scrub_delta != 0 {
-            if self.is_3d() && !self.timeline3d.keyframes.is_empty() {
+            if self.phase == SimPhase::BakedPlayback {
+                if let Some(anim) = &self.baked_anim {
+                    if !anim.frames.is_empty() {
+                        self.baked_playing = false;
+                        let cur = self.baked_frame_f.floor() as isize;
+                        let next = (cur + scrub_delta as isize)
+                            .clamp(0, anim.frames.len() as isize - 1);
+                        self.baked_frame_f = next as f32;
+                    }
+                }
+            } else if self.is_3d() && !self.timeline3d.keyframes.is_empty() {
                 self.paused = true;
                 let cur = self
                     .timeline3d
@@ -1951,6 +2441,33 @@ impl eframe::App for RustedSpaceSimApp {
         }
 
         self.handle_hotkeys(ctx);
+
+        // Progressive offline pre-render baker (~24 ms budget per frame so UI never freezes)
+        if self.bake_job.is_some() {
+            self.tick_bake_job();
+        }
+
+        // Zero-lag pre-rendered playback clock (zero particle physics processed!)
+        if self.phase == SimPhase::BakedPlayback {
+            self.physics_ms = 0.0;
+            if self.baked_playing {
+                if let Some(anim) = &self.baked_anim {
+                    let n = anim.frames.len();
+                    if n > 1 {
+                        self.baked_frame_f +=
+                            self.wall_dt_last * anim.fps as f32 * self.baked_speed;
+                        if self.baked_frame_f >= n as f32 {
+                            if self.baked_loop {
+                                self.baked_frame_f %= n as f32;
+                            } else {
+                                self.baked_frame_f = (n - 1) as f32;
+                                self.baked_playing = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         #[cfg(target_arch = "wasm32")]
         if self.is_3d() {
@@ -2191,6 +2708,36 @@ impl eframe::App for RustedSpaceSimApp {
                                 self.reset_to_staging();
                             }
                         }
+                        SimPhase::BakedPlayback => {
+                            let (play_label, play_bg, play_fg) = if self.baked_playing {
+                                ("⏸ Pause", ACCENT_AMBER, Color32::from_rgb(22, 16, 8))
+                            } else {
+                                ("▶ Play", ACCENT_EMERALD, Color32::from_rgb(10, 22, 16))
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(play_label)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(play_fg),
+                                    )
+                                    .fill(play_bg)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_text("Play / Pause zero-lag baked animation (Space)")
+                                .clicked()
+                            {
+                                self.baked_playing = !self.baked_playing;
+                            }
+                            if ui
+                                .button("↩ Live Sim")
+                                .on_hover_text("Exit baked playback and return to live simulation (Key: R)")
+                                .clicked()
+                            {
+                                self.exit_baked_playback();
+                            }
+                        }
                     }
 
                     if self.phase == SimPhase::Staging || self.is_in_blueprint_cad() {
@@ -2401,7 +2948,11 @@ impl eframe::App for RustedSpaceSimApp {
             .exact_height(26.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (phase_txt, phase_fg, phase_bg) = if self.phase == SimPhase::Staging {
+                    let (phase_txt, phase_fg, phase_bg) = if self.bake_job.is_some() {
+                        ("⚙ BAKING", ACCENT_VIOLET, Color32::from_rgb(32, 20, 52))
+                    } else if self.phase == SimPhase::BakedPlayback {
+                        ("🎞 BAKED · ZERO-LAG", ACCENT_VIOLET, Color32::from_rgb(30, 20, 50))
+                    } else if self.phase == SimPhase::Staging {
                         ("• STAGING", ACCENT_EMERALD, Color32::from_rgb(14, 36, 28))
                     } else if self.paused {
                         ("⏸ PAUSED", ACCENT_AMBER, Color32::from_rgb(40, 30, 14))
@@ -2409,12 +2960,14 @@ impl eframe::App for RustedSpaceSimApp {
                         ("▶ RUNNING", ACCENT_CYAN, Color32::from_rgb(14, 34, 52))
                     };
                     pill_badge(ui, phase_txt, phase_fg, phase_bg);
-                    pill_badge(
-                        ui,
-                        self.active_tool.short_label(),
-                        TEXT_PRIMARY,
-                        BG_CARD,
-                    );
+                    if self.phase != SimPhase::BakedPlayback {
+                        pill_badge(
+                            ui,
+                            self.active_tool.short_label(),
+                            TEXT_PRIMARY,
+                            BG_CARD,
+                        );
+                    }
                     if self.gif_recording {
                         pill_badge(
                             ui,
@@ -2423,7 +2976,14 @@ impl eframe::App for RustedSpaceSimApp {
                             Color32::from_rgb(46, 16, 20),
                         );
                     }
-                    let cursor_txt = if self.is_3d() {
+                    let cursor_txt = if self.phase == SimPhase::BakedPlayback {
+                        if self.baked_anim.as_ref().is_some_and(|a| a.is_3d) {
+                            "3D Movable Replay · Drag:Orbit · Shift/Right/Mid:Pan · Scroll:Zoom (0 physics)"
+                                .to_string()
+                        } else {
+                            "2D Movable Replay · Drag:Pan · Scroll:Zoom (0 physics)".to_string()
+                        }
+                    } else if self.is_3d() {
                         if let Some(wp) = self.hover_world_pos_3d {
                             format!("3D ({:+.1}, {:+.1}, {:+.1}) cm", wp.x, wp.y, wp.z)
                         } else {
@@ -2442,59 +3002,276 @@ impl eframe::App for RustedSpaceSimApp {
                             .color(TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let backend_tag = if self.is_3d() {
-                            if self.use_vulkan_gpu && self.vulkan_engine_3d.is_some() {
-                                "3D · Vulkan GPU"
-                            } else {
-                                "3D · Rayon CPU"
+                        if self.phase == SimPhase::BakedPlayback {
+                            if let Some(anim) = &self.baked_anim {
+                                let fi = (self.baked_frame_f.floor() as usize)
+                                    .min(anim.frames.len().saturating_sub(1));
+                                let (pts, t_us) = anim
+                                    .frames
+                                    .get(fi)
+                                    .map_or((0, 0.0), |f| (f.particles.len(), f.time_us));
+                                let dim_lbl = if anim.is_3d { "3D Baked" } else { "2D Baked" };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} (No Physics)  |  {} pts  |  F {}/{}  |  t {:.1} µs  |  {:.0} FPS  |  phys 0.0 ms  |  ren {:.1} ms",
+                                        dim_lbl,
+                                        pts,
+                                        fi + 1,
+                                        anim.frames.len(),
+                                        t_us,
+                                        self.fps_smooth,
+                                        self.render_ms,
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ACCENT_VIOLET),
+                                );
                             }
-                        } else if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
-                            "2D · Vulkan GPU"
                         } else {
-                            "2D · Rayon CPU"
-                        };
-                        #[cfg(target_arch = "wasm32")]
-                        let backend_tag = if self.is_3d() {
-                            if self.use_vulkan_gpu && self.webgpu_engine_3d.is_some() {
-                                "3D · WebGPU Compute"
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let backend_tag = if self.is_3d() {
+                                if self.use_vulkan_gpu && self.vulkan_engine_3d.is_some() {
+                                    "3D · Vulkan GPU"
+                                } else {
+                                    "3D · Rayon CPU"
+                                }
+                            } else if self.use_vulkan_gpu && self.vulkan_engine.is_some() {
+                                "2D · Vulkan GPU"
                             } else {
-                                "3D · WASM CPU"
-                            }
-                        } else if self.use_vulkan_gpu && self.webgpu_engine.is_some() {
-                            "2D · WebGPU Compute"
-                        } else if self.web_gfx_backend == "WebGPU" {
-                            "2D · WebGPU / WASM CPU"
-                        } else {
-                            "2D · WebGL2 / WASM CPU"
-                        };
-                        let dt_ns = self.active_last_dt() * 1000.0;
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}  |  {} pts  |  t {:.1} µs  |  dt {:.0} ns  |  {:.0} FPS  |  phys {:.1} ms  |  ren {:.1} ms",
-                                backend_tag,
-                                self.active_world_len(),
-                                self.active_time_us(),
-                                dt_ns,
-                                self.fps_smooth,
-                                self.physics_ms,
-                                self.render_ms,
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_SECONDARY),
-                        );
+                                "2D · Rayon CPU"
+                            };
+                            #[cfg(target_arch = "wasm32")]
+                            let backend_tag = if self.is_3d() {
+                                if self.use_vulkan_gpu && self.webgpu_engine_3d.is_some() {
+                                    "3D · WebGPU Compute"
+                                } else {
+                                    "3D · WASM CPU"
+                                }
+                            } else if self.use_vulkan_gpu && self.webgpu_engine.is_some() {
+                                "2D · WebGPU Compute"
+                            } else if self.web_gfx_backend == "WebGPU" {
+                                "2D · WebGPU / WASM CPU"
+                            } else {
+                                "2D · WebGL2 / WASM CPU"
+                            };
+                            let dt_ns = self.active_last_dt() * 1000.0;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}  |  {} pts  |  t {:.1} µs  |  dt {:.0} ns  |  {:.0} FPS  |  phys {:.1} ms  |  ren {:.1} ms",
+                                    backend_tag,
+                                    self.active_world_len(),
+                                    self.active_time_us(),
+                                    dt_ns,
+                                    self.fps_smooth,
+                                    self.physics_ms,
+                                    self.render_ms,
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
                     });
                 });
             });
 
-        // --- BOTTOM TIMELINE SCRUBBER & REPLAY BAR (Active in Running / Paused) ---
+        // --- BOTTOM PROGRESS / ZERO-LAG BAKED PLAYER / TIMELINE SCRUBBER BAR ---
         let kf_len = if self.is_3d() {
             self.timeline3d.keyframes.len()
         } else {
             self.timeline.keyframes.len()
         };
-        if self.phase == SimPhase::Running && kf_len > 1 {
+        if let Some((done_f, total_f, elapsed_s, auto_mp4)) = self.bake_job.as_ref().map(|j| {
+            (
+                j.anim.frames.len(),
+                j.total_frames,
+                j.started_at.elapsed().as_secs_f32(),
+                j.auto_export_mp4,
+            )
+        }) {
+            egui::TopBottomPanel::bottom("bake_progress_bar")
+                .frame(
+                    Frame::new()
+                        .fill(Color32::from_rgb(16, 16, 30))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET))
+                        .inner_margin(Margin::symmetric(12, 5)),
+                )
+                .exact_height(36.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(if auto_mp4 {
+                                "⚙ BAKING FOR MP4 EXPORT"
+                            } else {
+                                "⚙ BAKING PRE-RENDERED MOVABLE AREA"
+                            })
+                            .strong()
+                            .size(11.0)
+                            .color(ACCENT_VIOLET),
+                        );
+                        let frac = (done_f as f32 / total_f.max(1) as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(260.0)
+                                .text(format!("{done_f}/{total_f} frames ({:.0}%)", frac * 100.0)),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{elapsed_s:.1}s"))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui.button("✖ Cancel (Esc)").clicked() {
+                            self.cancel_bake_job();
+                            self.set_toast("Bake cancelled");
+                        }
+                    });
+                });
+        } else if self.phase == SimPhase::BakedPlayback {
+            let mut want_export_mp4 = false;
+            let mut want_save_rplay = false;
+            let mut want_export_html = false;
+            let mut want_exit = false;
+            if let Some((n_frames, is_3d, cur_t_us, mem_mb)) = self.baked_anim.as_ref().map(|a| {
+                let n = a.frames.len();
+                let fi = (self.baked_frame_f.floor() as usize).min(n.saturating_sub(1));
+                let t = a.frames.get(fi).map_or(0.0, |f| f.time_us);
+                (n, a.is_3d, t, a.approx_mem_mb())
+            }) {
+                let max_idx = n_frames.saturating_sub(1);
+                let mut cur_idx = (self.baked_frame_f.floor() as usize).min(max_idx);
+                egui::TopBottomPanel::bottom("baked_player_bar")
+                    .frame(
+                        Frame::new()
+                            .fill(Color32::from_rgb(14, 16, 30))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET))
+                            .inner_margin(Margin::symmetric(12, 5)),
+                    )
+                    .exact_height(38.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(if is_3d {
+                                    "🎞 3D MOVABLE PLAYER"
+                                } else {
+                                    "🎞 2D MOVABLE PLAYER"
+                                })
+                                .strong()
+                                .size(11.0)
+                                .color(ACCENT_VIOLET),
+                            );
+                            if ui.small_button("⏮").on_hover_text("First frame").clicked() {
+                                self.baked_frame_f = 0.0;
+                                self.baked_playing = false;
+                            }
+                            if ui.small_button("◀").on_hover_text("Previous frame (Left)").clicked()
+                                && cur_idx > 0
+                            {
+                                self.baked_frame_f = (cur_idx - 1) as f32;
+                                self.baked_playing = false;
+                            }
+                            if ui
+                                .small_button(if self.baked_playing { "⏸" } else { "▶" })
+                                .on_hover_text("Play / Pause (Space)")
+                                .clicked()
+                            {
+                                self.baked_playing = !self.baked_playing;
+                            }
+                            if ui.small_button("▶|").on_hover_text("Next frame (Right)").clicked()
+                                && cur_idx < max_idx
+                            {
+                                self.baked_frame_f = (cur_idx + 1) as f32;
+                                self.baked_playing = false;
+                            }
+                            if ui.small_button("⏭").on_hover_text("Last frame").clicked() {
+                                self.baked_frame_f = max_idx as f32;
+                                self.baked_playing = false;
+                            }
+                            ui.toggle_value(&mut self.baked_loop, "🔁");
+
+                            let slider_resp = ui.add(
+                                egui::Slider::new(&mut cur_idx, 0..=max_idx)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+                            if slider_resp.changed() {
+                                self.baked_frame_f = cur_idx as f32;
+                                self.baked_playing = false;
+                            }
+
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "F {}/{} · t {:5.1} µs ({mem_mb:.1} MB)",
+                                    cur_idx + 1,
+                                    n_frames,
+                                    cur_t_us
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_PRIMARY),
+                            );
+                            for spd in [0.25_f32, 0.5, 1.0, 2.0] {
+                                let lbl = if (spd - 1.0).abs() < 0.01 {
+                                    "1×"
+                                } else if (spd - 2.0).abs() < 0.01 {
+                                    "2×"
+                                } else if (spd - 0.5).abs() < 0.01 {
+                                    "0.5×"
+                                } else {
+                                    "0.25×"
+                                };
+                                if ui
+                                    .selectable_label((self.baked_speed - spd).abs() < 0.01, lbl)
+                                    .clicked()
+                                {
+                                    self.baked_speed = spd;
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .small_button("🎬 MP4")
+                                .on_hover_text("Encode MP4 video from current movable camera view")
+                                .clicked()
+                            {
+                                want_export_mp4 = true;
+                            }
+                            if ui
+                                .small_button("💾 .rplay")
+                                .on_hover_text("Save compact zero-lag movable replay file")
+                                .clicked()
+                            {
+                                want_save_rplay = true;
+                            }
+                            if ui
+                                .small_button("🌐 HTML")
+                                .on_hover_text("Export standalone offline movable HTML5 viewer")
+                                .clicked()
+                            {
+                                want_export_html = true;
+                            }
+                            if ui
+                                .small_button("↩ Live")
+                                .on_hover_text("Return to live physics (Key: R)")
+                                .clicked()
+                            {
+                                want_exit = true;
+                            }
+                        });
+                    });
+            }
+            if want_export_mp4 {
+                self.export_baked_mp4_now();
+            }
+            if want_save_rplay {
+                self.save_baked_rplay_now();
+            }
+            if want_export_html {
+                self.export_movable_html_now();
+            }
+            if want_exit {
+                self.exit_baked_playback();
+            }
+        } else if self.phase == SimPhase::Running && kf_len > 1 {
             egui::TopBottomPanel::bottom("timeline_scrubber")
                 .frame(
                     Frame::new()
@@ -2598,6 +3375,13 @@ impl eframe::App for RustedSpaceSimApp {
                         {
                             self.export_replay_gif_now();
                         }
+                        if ui
+                            .small_button("🎬 Export MP4")
+                            .on_hover_text("Encode H.264 MP4 video from recorded timeline keyframes")
+                            .clicked()
+                        {
+                            self.export_baked_mp4_now();
+                        }
                     });
                 });
         }
@@ -2615,6 +3399,8 @@ impl eframe::App for RustedSpaceSimApp {
                     && self.proj_submode == BuilderSubMode::BlueprintCad
                 {
                     self.proj_bp_editor.draw_canvas(ctx, ui, sim_dx);
+                } else if self.phase == SimPhase::BakedPlayback {
+                    self.draw_viewport_baked(ctx, ui);
                 } else if self.is_3d() {
                     self.draw_viewport_3d(ctx, ui);
                 } else {
@@ -2626,6 +3412,8 @@ impl eframe::App for RustedSpaceSimApp {
         self.draw_help_modal(ctx);
 
         if (self.phase == SimPhase::Running && !self.paused && self.active_world_len() > 0)
+            || (self.phase == SimPhase::BakedPlayback && self.baked_playing)
+            || self.bake_job.is_some()
             || self.canvas_drag.is_some()
         {
             ctx.request_repaint();
@@ -3767,6 +4555,169 @@ impl RustedSpaceSimApp {
                     ui.selectable_value(&mut self.camera_track, mode, mode.label());
                 }
             });
+        });
+
+        // --- Offline Pre-Render Baker, Zero-Lag Movable Area & MP4 Video Export ---
+        studio_card(ui, "RENDER, BAKE & EXPORT (MP4 / MOVABLE)", ACCENT_VIOLET, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Pre-bake particle physics once, then pan/orbit/zoom at 60 FPS with zero physics lag or export MP4 / Movable HTML.",
+                )
+                .size(10.5)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(3.0);
+
+            egui::Grid::new("bake_export_cfg")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Frames:").size(11.0).color(TEXT_SECONDARY));
+                    ui.add(egui::Slider::new(&mut self.bake_frames, 30..=360).suffix(" f"));
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Substeps / Frame:").size(11.0).color(TEXT_SECONDARY));
+                    ui.add(egui::Slider::new(&mut self.bake_substeps, 1..=24));
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Playback FPS:").size(11.0).color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        for fps in [24u16, 30, 60] {
+                            ui.selectable_value(&mut self.bake_fps, fps, format!("{fps}"));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("MP4 Quality:").size(11.0).color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        for res in Mp4Resolution::ALL {
+                            ui.selectable_value(&mut self.mp4_res, res, res.label());
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            let baking = self.bake_job.is_some();
+            ui.horizontal_wrapped(|ui| {
+                let bake_btn = egui::Button::new(
+                    egui::RichText::new("🎞 Bake Movable Area")
+                        .strong()
+                        .size(11.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(56, 36, 94))
+                .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET));
+                if ui
+                    .add_enabled(!baking && self.active_world_len() > 0, bake_btn)
+                    .on_hover_text("Pre-compute frames into a zero-lag movable 2D/3D playback area")
+                    .clicked()
+                {
+                    self.start_bake(false);
+                }
+
+                let mp4_bake_btn = egui::Button::new(
+                    egui::RichText::new("🎬 Bake & Export MP4")
+                        .strong()
+                        .size(11.5)
+                        .color(Color32::from_rgb(12, 20, 28)),
+                )
+                .fill(ACCENT_CYAN);
+                if ui
+                    .add_enabled(!baking && self.active_world_len() > 0, mp4_bake_btn)
+                    .on_hover_text("Pre-bake frames and immediately encode H.264 MP4 from current camera")
+                    .clicked()
+                {
+                    self.start_bake(true);
+                }
+
+                if baking && ui.button("✖ Cancel Bake").clicked() {
+                    self.cancel_bake_job();
+                    self.set_toast("Bake cancelled");
+                }
+            });
+
+            let has_timeline = if self.is_3d() {
+                self.timeline3d.keyframes.len() >= 2
+            } else {
+                self.timeline.keyframes.len() >= 2
+            };
+            let has_source = self.baked_anim.is_some() || has_timeline;
+
+            if let Some(anim) = &self.baked_anim {
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Cached: '{}' ({} · {}f @ {} FPS · {:.1} MB)",
+                        anim.name,
+                        if anim.is_3d { "3D" } else { "2D" },
+                        anim.frames.len(),
+                        anim.fps,
+                        anim.approx_mem_mb()
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(ACCENT_VIOLET),
+                );
+            }
+
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.baked_anim.is_some() {
+                    if self.phase == SimPhase::BakedPlayback {
+                        if ui.button("↩ Back to Live").clicked() {
+                            self.exit_baked_playback();
+                        }
+                    } else if ui.button("▶ Open Movable Player").clicked() {
+                        self.enter_baked_playback();
+                    }
+                }
+                if ui
+                    .add_enabled(has_source && !baking, egui::Button::new("🎬 Export MP4"))
+                    .on_hover_text("Encode MP4 from baked cache (or recorded timeline) using current camera")
+                    .clicked()
+                {
+                    self.export_baked_mp4_now();
+                }
+                if ui
+                    .add_enabled(has_source && !baking, egui::Button::new("💾 Save .rplay"))
+                    .on_hover_text("Save compact zero-lag movable replay to replays/ for instant reload")
+                    .clicked()
+                {
+                    self.save_baked_rplay_now();
+                }
+                if ui
+                    .add_enabled(has_source && !baking, egui::Button::new("🌐 Movable .html"))
+                    .on_hover_text("Export single-file offline HTML5 interactive pan/orbit/zoom player (zero physics)")
+                    .clicked()
+                {
+                    self.export_movable_html_now();
+                }
+            });
+
+            if !self.saved_rplays.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    ui.add_space(3.0);
+                    let mut pick_path: Option<std::path::PathBuf> = None;
+                    egui::ComboBox::from_id_salt("load_saved_rplay_combo")
+                        .width(280.0)
+                        .selected_text(format!(
+                            "📂 Load Saved .rplay ({})...",
+                            self.saved_rplays.len()
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (stem, path) in &self.saved_rplays {
+                                if ui.selectable_label(false, stem).clicked() {
+                                    pick_path = Some(path.clone());
+                                }
+                            }
+                        });
+                    if let Some(p) = pick_path {
+                        self.load_baked_rplay_now(&p);
+                    }
+                }
+            }
         });
 
         // --- Laboratory Instrumentation, Gauges & Data Export ---
@@ -5232,6 +6183,399 @@ impl RustedSpaceSimApp {
         }
 
         self.draw_viewport_pill_dock(ctx, rect);
+    }
+
+    fn draw_viewport_baked(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let Some((anim_is_3d, anim_len, anim_dx, anim_vis, anim_name, anim_fps)) =
+            self.baked_anim.as_ref().map(|a| {
+                (
+                    a.is_3d,
+                    a.frames.len(),
+                    a.dx,
+                    a.vis_mode,
+                    a.name.clone(),
+                    a.fps,
+                )
+            })
+        else {
+            self.exit_baked_playback();
+            return;
+        };
+        if anim_len == 0 {
+            self.exit_baked_playback();
+            return;
+        }
+
+        let avail = ui.available_size();
+        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let vp_w = rect.width().max(64.0);
+        let vp_h = rect.height().max(64.0);
+
+        // Zero-lag movable camera input (2D pan/zoom or 3D orbit/pan/dolly — zero physics!)
+        if anim_is_3d {
+            if response.hovered() {
+                let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                let zoom_factor = (-scroll * 0.0022).exp() / pinch.max(0.25);
+                if (zoom_factor - 1.0).abs() > 1e-4 {
+                    self.cam3d.distance = (self.cam3d.distance * zoom_factor).clamp(10.0, 680.0);
+                }
+            }
+            let left_pressed =
+                response.hovered() && ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+            let middle_pressed =
+                response.hovered() && ctx.input(|i| i.pointer.button_pressed(PointerButton::Middle));
+            let right_pressed = response.hovered()
+                && ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
+            let any_released = ctx.input(|i| {
+                i.pointer.button_released(PointerButton::Primary)
+                    || i.pointer.button_released(PointerButton::Middle)
+                    || i.pointer.button_released(PointerButton::Secondary)
+            });
+            let shift_held = ctx.input(|i| i.modifiers.shift);
+
+            if middle_pressed || right_pressed || (left_pressed && shift_held) {
+                self.canvas_drag = Some(CanvasDrag::Pan3D);
+            } else if left_pressed {
+                self.canvas_drag = Some(CanvasDrag::Orbit3D);
+            }
+            let delta = ctx.input(|i| i.pointer.delta());
+            match self.canvas_drag {
+                Some(CanvasDrag::Orbit3D) => {
+                    self.cam3d.yaw -= delta.x * 0.0085;
+                    self.cam3d.pitch = (self.cam3d.pitch + delta.y * 0.0075).clamp(-1.48, 1.48);
+                }
+                Some(CanvasDrag::Pan3D) => {
+                    let (_, right, up, _) = self.cam3d.basis();
+                    let scale = self.cam3d.distance / self.cam3d.focal_px(vp_h).max(1.0);
+                    self.cam3d.target -= right * (delta.x * scale);
+                    self.cam3d.target += up * (delta.y * scale);
+                }
+                _ => {}
+            }
+            if any_released {
+                self.canvas_drag = None;
+            }
+        } else {
+            if response.hovered() {
+                let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                let zoom_factor = (scroll * 0.0022).exp() * pinch;
+                if (zoom_factor - 1.0).abs() > 1e-4 {
+                    if let Some(hover_pos) = response.hover_pos() {
+                        let local = Vec2::new(hover_pos.x - rect.min.x, hover_pos.y - rect.min.y);
+                        let before = self.cam.screen_to_world(local, vp_w, vp_h);
+                        self.cam.zoom = (self.cam.zoom * zoom_factor).clamp(0.20, 180.0);
+                        let after = self.cam.screen_to_world(local, vp_w, vp_h);
+                        self.cam.center += before - after;
+                    } else {
+                        self.cam.zoom = (self.cam.zoom * zoom_factor).clamp(0.20, 180.0);
+                    }
+                }
+            }
+            let any_pressed = response.hovered()
+                && ctx.input(|i| {
+                    i.pointer.button_pressed(PointerButton::Primary)
+                        || i.pointer.button_pressed(PointerButton::Middle)
+                        || i.pointer.button_pressed(PointerButton::Secondary)
+                });
+            let any_released = ctx.input(|i| {
+                i.pointer.button_released(PointerButton::Primary)
+                    || i.pointer.button_released(PointerButton::Middle)
+                    || i.pointer.button_released(PointerButton::Secondary)
+            });
+            if any_pressed {
+                self.canvas_drag = Some(CanvasDrag::PanCamera);
+            }
+            if matches!(self.canvas_drag, Some(CanvasDrag::PanCamera)) {
+                let delta = ctx.input(|i| i.pointer.delta());
+                self.cam.center.x -= delta.x / self.cam.zoom;
+                self.cam.center.y += delta.y / self.cam.zoom;
+            }
+            if any_released {
+                self.canvas_drag = None;
+            }
+        }
+
+        let frame_idx = (self.baked_frame_f.floor() as usize).min(anim_len - 1);
+        let rw = (vp_w.round() as usize).clamp(64, 4096);
+        let rh = (vp_h.round() as usize).clamp(64, 2560);
+        let cam_bits = if anim_is_3d {
+            [
+                self.cam3d.target.x.to_bits(),
+                self.cam3d.target.y.to_bits(),
+                self.cam3d.target.z.to_bits(),
+                self.cam3d.yaw.to_bits(),
+                self.cam3d.pitch.to_bits(),
+                self.cam3d.distance.to_bits(),
+            ]
+        } else {
+            [
+                self.cam.center.x.to_bits(),
+                self.cam.center.y.to_bits(),
+                self.cam.zoom.to_bits(),
+                0,
+                0,
+                0,
+            ]
+        };
+        let render_key = ViewportRenderKeyBaked {
+            anim_id: self.baked_anim_id,
+            frame_idx,
+            is_3d: anim_is_3d,
+            width: rw,
+            height: rh,
+            cam_bits,
+            show_starfield: self.show_starfield,
+            show_grid: self.show_grid_3d,
+            cutaway_enabled: self.cutaway_3d,
+            cutaway_z_bits: self.cutaway_z.to_bits(),
+        };
+
+        if self.texture.is_none() || self.last_render_key_baked != Some(render_key) {
+            let t_ren = Instant::now();
+            if let Some(anim) = &self.baked_anim {
+                let frame = &anim.frames[frame_idx];
+                if anim_is_3d {
+                    self.baked_canvas.render_3d(
+                        frame,
+                        anim_dx,
+                        &self.cam3d,
+                        rw,
+                        rh,
+                        Render3DOpts {
+                            vis_mode: anim_vis,
+                            show_starfield: self.show_starfield,
+                            show_grid: self.show_grid_3d,
+                            cutaway_enabled: self.cutaway_3d,
+                            cutaway_z: self.cutaway_z,
+                        },
+                    );
+                } else {
+                    self.baked_canvas.render_2d(
+                        frame,
+                        anim_dx,
+                        &self.cam,
+                        rw,
+                        rh,
+                        self.show_starfield,
+                    );
+                }
+            }
+            self.render_ms =
+                0.85 * self.render_ms + 0.15 * (t_ren.elapsed().as_secs_f32() * 1000.0);
+
+            let color_image = ColorImage {
+                size: [rw, rh],
+                pixels: self.baked_canvas.pixels.clone(),
+            };
+            match &mut self.texture {
+                Some(tex) => tex.set(color_image, TextureOptions::NEAREST),
+                None => {
+                    self.texture = Some(ctx.load_texture(
+                        "continuum_viewport",
+                        color_image,
+                        TextureOptions::NEAREST,
+                    ));
+                }
+            }
+            self.last_render_key_baked = Some(render_key);
+        }
+
+        if let Some(tex) = &self.texture {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        let painter = ui.painter_at(rect);
+        draw_quantitative_colorbar(&painter, rect, anim_vis);
+        if anim_is_3d {
+            draw_axis_triad_3d(&painter, rect, &self.cam3d);
+        }
+
+        // Baked mode watermark banner (bottom-left above status bar)
+        let banner = format!(
+            "PRE-RENDERED {} · '{}' ({}f @ {} FPS) · ZERO PHYSICS",
+            if anim_is_3d { "3D" } else { "2D" },
+            anim_name,
+            anim_len,
+            anim_fps
+        );
+        let b_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + 12.0, rect.max.y - 34.0),
+            EguiVec2::new((banner.len() as f32 * 6.8 + 20.0).min(rect.width() - 24.0), 22.0),
+        );
+        draw_glass_panel(&painter, b_rect, ACCENT_VIOLET, 10);
+        painter.text(
+            b_rect.center(),
+            Align2::CENTER_CENTER,
+            banner,
+            FontId::monospace(10.2),
+            ACCENT_VIOLET,
+        );
+
+        // Transient status toast
+        if let Some((msg, ts)) = &self.status_toast {
+            let age = ts.elapsed().as_secs_f32();
+            if age < 4.0 {
+                let alpha = ((4.0 - age) / 0.8).clamp(0.0, 1.0);
+                let toast_r = Rect::from_center_size(
+                    Pos2::new(rect.center().x, rect.max.y - 54.0),
+                    EguiVec2::new(540.0, 28.0),
+                );
+                let a_border = Color32::from_rgba_unmultiplied(
+                    ACCENT_EMERALD.r(),
+                    ACCENT_EMERALD.g(),
+                    ACCENT_EMERALD.b(),
+                    (200.0 * alpha) as u8,
+                );
+                painter.rect_filled(
+                    toast_r,
+                    CornerRadius::same(14),
+                    Color32::from_rgba_unmultiplied(12, 22, 32, (232.0 * alpha) as u8),
+                );
+                painter.rect_stroke(
+                    toast_r,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, a_border),
+                    StrokeKind::Outside,
+                );
+                painter.text(
+                    toast_r.center(),
+                    Align2::CENTER_CENTER,
+                    format!("✔ {msg}"),
+                    FontId::monospace(11.0),
+                    Color32::from_rgba_unmultiplied(165, 245, 205, (255.0 * alpha) as u8),
+                );
+            } else {
+                self.status_toast = None;
+            }
+        }
+
+        // Floating top-center baked-player dock
+        if !self.show_scenario_browser && !self.show_help_modal {
+            let mut want_mp4 = false;
+            let mut want_rplay = false;
+            let mut want_html = false;
+            let mut want_png = false;
+            let mut want_fit = false;
+            let mut want_exit = false;
+            egui::Area::new(egui::Id::new("baked_viewport_pill_dock"))
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::new(rect.center().x, rect.min.y + 8.0))
+                .pivot(Align2::CENTER_TOP)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(bg_glass())
+                        .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (ptxt, pbg, pfg) = if self.baked_playing {
+                                        ("⏸ Pause", ACCENT_AMBER, Color32::from_rgb(22, 16, 8))
+                                    } else {
+                                        ("▶ Play", ACCENT_EMERALD, Color32::from_rgb(10, 22, 16))
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(ptxt)
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(pfg),
+                                            )
+                                            .fill(pbg)
+                                            .corner_radius(CornerRadius::same(8)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.baked_playing = !self.baked_playing;
+                                    }
+                                    if ui.small_button("↩ Live Sim").clicked() {
+                                        want_exit = true;
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .small_button("🎬 MP4")
+                                        .on_hover_text("Export MP4 from this camera angle")
+                                        .clicked()
+                                    {
+                                        want_mp4 = true;
+                                    }
+                                    if ui
+                                        .small_button("💾 .rplay")
+                                        .on_hover_text("Save movable replay cache")
+                                        .clicked()
+                                    {
+                                        want_rplay = true;
+                                    }
+                                    if ui
+                                        .small_button("🌐 Movable .html")
+                                        .on_hover_text("Export standalone offline movable HTML viewer")
+                                        .clicked()
+                                    {
+                                        want_html = true;
+                                    }
+                                    if ui.small_button("📷 PNG").clicked() {
+                                        want_png = true;
+                                    }
+                                    ui.separator();
+                                    ui.toggle_value(&mut self.show_starfield, "⭐ Stars");
+                                    if ui.small_button("⌖ Fit").clicked() {
+                                        want_fit = true;
+                                    }
+                                });
+                                if anim_is_3d {
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for vp in ViewPreset3D::ALL {
+                                            if ui.small_button(vp.label()).clicked() {
+                                                self.cam3d.apply_preset(vp);
+                                                if vp == ViewPreset3D::Cutaway34 {
+                                                    self.cutaway_3d = true;
+                                                    self.cutaway_z = 0.0;
+                                                }
+                                            }
+                                        }
+                                        ui.separator();
+                                        ui.toggle_value(&mut self.show_grid_3d, "▦ Grid");
+                                        ui.toggle_value(&mut self.cutaway_3d, "✂ Cutaway");
+                                        if self.cutaway_3d {
+                                            ui.add(
+                                                egui::Slider::new(&mut self.cutaway_z, -24.0..=24.0)
+                                                    .text("Z"),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                });
+            if want_mp4 {
+                self.export_baked_mp4_now();
+            }
+            if want_rplay {
+                self.save_baked_rplay_now();
+            }
+            if want_html {
+                self.export_movable_html_now();
+            }
+            if want_png {
+                self.export_png_now();
+            }
+            if want_fit {
+                self.fit_camera_to_baked();
+            }
+            if want_exit {
+                self.exit_baked_playback();
+            }
+        }
     }
 
     fn draw_viewport_pill_dock(&mut self, ctx: &egui::Context, rect: Rect) {
