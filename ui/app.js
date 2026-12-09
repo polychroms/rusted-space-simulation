@@ -189,10 +189,13 @@ function applyState(next, rebuildDrawer = true) {
     editBtn.textContent = "↺ Edit";
   }
 
-  // Baked controls
+  // Baked & timeline replay speed controls
   $("bp-loop").classList.toggle("active", next.baked_loop);
   $("bp-speeds").querySelectorAll("button").forEach((b) => {
     b.classList.toggle("active", Math.abs(parseFloat(b.dataset.spd) - next.baked_speed) < 0.01);
+  });
+  $("tl-speeds").querySelectorAll("button").forEach((b) => {
+    b.classList.toggle("active", Math.abs(parseFloat(b.dataset.spd) - next.tl_speed) < 0.01);
   });
 
   renderDock();
@@ -1026,7 +1029,7 @@ function renderScenarioGrid() {
 // REAL-TIME BINARY FRAME LOOP & HUD UPDATE
 // ============================================================================
 function overlaySignature(meta, w, h, drawer) {
-  if (meta.phase === "running" && !meta.paused) return "";
+  if (meta.phase === "running" && (!meta.paused || meta.tl_playing)) return "";
   return JSON.stringify([
     w, h, drawer, meta.phase, meta.scene_rev,
     meta.handles, meta.trajs, meta.drag_preview,
@@ -1090,7 +1093,7 @@ async function frameLoop() {
 
   const active = Boolean(
     pendingMove || simDragging || lastMeta?.bake || lastMeta?.toast ||
-    (lastMeta?.phase === "running" && !lastMeta?.paused) ||
+    (lastMeta?.phase === "running" && (!lastMeta?.paused || lastMeta?.tl_playing)) ||
     (lastMeta?.phase === "baked" && lastMeta?.baked_playing)
   );
   if (active) {
@@ -1244,6 +1247,9 @@ function updateLiveHud(meta, vw, vh) {
     barTl.classList.remove("hidden");
     wm.classList.add("hidden");
     $("tl-tag").textContent = meta.sim_dim === "3d" ? "3D REPLAY" : "REPLAY";
+    const tlPlay = $("tl-play");
+    tlPlay.textContent = meta.tl_playing ? "⏸" : "▶";
+    tlPlay.className = `gbtn btn-sm icon-btn ${meta.tl_playing ? "btn-amber" : "btn-emerald"}`;
     const sl = $("tl-slider");
     sl.max = String(meta.tl_len - 1);
     if (document.activeElement !== sl) sl.value = String(meta.tl_idx);
@@ -1357,9 +1363,11 @@ function bindGlobalControls() {
 
   $("tl-first").onclick = () => invoke("scrub_timeline", { idx: 0 }).then(wakeLoop);
   $("tl-prev").onclick = () => invoke("step_timeline", { delta: -1 }).then(wakeLoop);
+  $("tl-play").onclick = () => runTransport("tl_play_toggle");
   $("tl-slider").oninput = (e) => invoke("scrub_timeline", { idx: +e.target.value }).then(wakeLoop);
   $("tl-next").onclick = () => invoke("step_timeline", { delta: 1 }).then(wakeLoop);
   $("tl-last").onclick = () => invoke("scrub_timeline", { idx: Math.max(0, (lastMeta?.tl_len || 1) - 1) }).then(wakeLoop);
+  $("tl-speeds").querySelectorAll("button").forEach((b) => (b.onclick = () => patchSettings({ tl_speed: +b.dataset.spd }, false)));
   $("tl-resume").onclick = () => runTransport("tl_resume");
   $("tl-gif").onclick = () => runTransport("replay_gif");
   $("tl-mp4").onclick = () => runTransport("export_mp4");

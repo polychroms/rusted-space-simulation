@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO="polychroms/rusted-space-simulation"
-VERSION="v1.2.1"
+VERSION="v1.2.2"
 INSTALL_DIR="${INSTALL_DIR:-}"
 FROM_SOURCE=0
 
@@ -14,7 +14,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>   GitHub release tag to install (default: v1.2.1)
+  --version <tag>   GitHub release tag to install (default: v1.2.2)
   --dir <path>      Target bin directory (default: ~/bin, or /usr/local/bin if root)
   --from-source     Download GitHub source archive and build with cargo --release
   -h, --help        Show this help message

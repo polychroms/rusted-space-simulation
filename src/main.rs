@@ -255,7 +255,7 @@ fn wheel_zoom(state: State<'_, SharedState>, x: f32, y: f32, w: f32, h: f32, del
 
 fn print_help() {
     println!(
-        "Rusted Space Simulation (rssim) v1.2.1
+        "Rusted Space Simulation (rssim) v1.2.2
 2D & 3D Vulkan GPU Continuum Elasto-Plastic, Reactive Detonation & Planetary Hydrocode
 (Mie-Gruneisen + JWL EOS + CSPM Renormalization + Johnson-Cook Viscoplasticity + 2D/3D LDS Self-Gravity)
 
@@ -289,7 +289,9 @@ fn main() {
     tauri::Builder::default()
         .manage(Mutex::new(AppState::new()))
         .setup(|app| {
+            app.set_theme(Some(tauri::Theme::Dark));
             if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_theme(Some(tauri::Theme::Dark));
                 if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../packaging/rssim.png")) {
                     let _ = win.set_icon(icon);
                 }

@@ -541,6 +541,7 @@ pub struct FullStateDto {
     mp4_res: usize,
     baked_loop: bool,
     baked_speed: f32,
+    tl_speed: f32,
     baked: Option<BakedSummaryDto>,
     remnant: Option<RemnantDto>,
     target_cad: CadInfoDto,
@@ -590,6 +591,7 @@ pub struct SettingsPatch {
     pub baked_playing: Option<bool>,
     pub baked_loop: Option<bool>,
     pub baked_speed: Option<f32>,
+    pub tl_speed: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -647,6 +649,7 @@ struct FrameMetaDto {
     tl_idx: usize,
     tl_len: usize,
     tl_branched: bool,
+    tl_playing: bool,
     peak_p_gpa: f32,
     peak_v_kms: f32,
     det: usize,
@@ -901,6 +904,9 @@ pub struct AppState {
     baked_playing: bool,
     baked_loop: bool,
     baked_speed: f32,
+    tl_playing: bool,
+    tl_play_f: f32,
+    tl_speed: f32,
     saved_rplays: Vec<(String, PathBuf)>,
 
     last_frame_instant: Instant,
@@ -1036,6 +1042,9 @@ impl AppState {
             baked_playing: true,
             baked_loop: true,
             baked_speed: 1.0,
+            tl_playing: false,
+            tl_play_f: 0.0,
+            tl_speed: 1.0,
             saved_rplays: list_saved_rplays(),
             last_frame_instant: Instant::now(),
             fps_smooth: 60.0,
@@ -1273,6 +1282,7 @@ impl AppState {
             mp4_res,
             baked_loop: self.baked_loop,
             baked_speed: self.baked_speed,
+            tl_speed: self.tl_speed,
             baked: self.baked_anim.as_ref().map(|a| BakedSummaryDto {
                 name: a.name.clone(),
                 is_3d: a.is_3d,
@@ -1302,7 +1312,12 @@ impl AppState {
                 if self.phase == SimPhase::Staging { rebuild = true; } else { self.reset_to_staging(); }
             }
         }
-        if let Some(v) = p.paused { self.paused = v; }
+        if let Some(v) = p.paused {
+            self.paused = v;
+            if !v {
+                self.tl_playing = false;
+            }
+        }
         if let Some(v) = p.vis_idx {
             if let Some(&m) = VisMode::ALL.get(v) { self.vis_mode = m; }
         }
@@ -1356,6 +1371,7 @@ impl AppState {
         if let Some(v) = p.baked_playing { self.baked_playing = v; }
         if let Some(v) = p.baked_loop { self.baked_loop = v; }
         if let Some(v) = p.baked_speed { self.baked_speed = v.clamp(0.1, 4.0); }
+        if let Some(v) = p.tl_speed { self.tl_speed = v.clamp(0.1, 4.0); }
         if rebuild { self.rebuild_staging_world(); }
         self.bump();
     }
@@ -1374,6 +1390,7 @@ impl AppState {
         self.sim_dim = dim;
         self.phase = SimPhase::Staging;
         self.paused = false;
+        self.tl_playing = false;
         self.canvas_drag = None;
         self.invalidate_renders();
         self.pinned_probe_2d = None;
@@ -1421,6 +1438,7 @@ impl AppState {
         self.phase = SimPhase::Staging;
         self.tab = WorkspaceTab::Simulation;
         self.paused = false;
+        self.tl_playing = false;
         self.canvas_drag = None;
         self.pending_drag_undo = None;
         self.gauges.clear();
@@ -1476,6 +1494,7 @@ impl AppState {
                             self.rebuild_staging_world();
                             self.phase = SimPhase::Running;
                             self.paused = false;
+                            self.tl_playing = false;
                             self.prev_detonated_count = if self.is_3d() {
                                 self.world3d.detonated_count
                             } else {
@@ -1486,7 +1505,10 @@ impl AppState {
                             self.tab = WorkspaceTab::Simulation;
                         }
                     }
-                    SimPhase::Running => self.paused = !self.paused,
+                    SimPhase::Running => {
+                        self.tl_playing = false;
+                        self.paused = !self.paused;
+                    }
                 }
             }
             "step" => {
@@ -1494,6 +1516,7 @@ impl AppState {
                     self.step_baked(1);
                     return;
                 }
+                self.tl_playing = false;
                 if self.phase == SimPhase::Staging {
                     self.phase = SimPhase::Running;
                 }
@@ -1530,6 +1553,7 @@ impl AppState {
             "open_baked" => {
                 if self.baked_anim.is_some() {
                     self.phase = SimPhase::Baked;
+                    self.tl_playing = false;
                     self.canvas_drag = None;
                     self.last_key_baked = None;
                     self.tab = WorkspaceTab::Simulation;
@@ -1543,7 +1567,31 @@ impl AppState {
             "export_mp4" => self.export_baked_mp4_now(),
             "save_rplay" => self.save_baked_rplay_now(),
             "export_html" => self.export_movable_html_now(),
+            "tl_play_toggle" => {
+                if self.phase == SimPhase::Running {
+                    let (len, active) = self.active_timeline_info();
+                    if len > 1 {
+                        if self.tl_playing {
+                            self.tl_playing = false;
+                        } else {
+                            self.paused = true;
+                            let cur = active.unwrap_or(len - 1);
+                            if cur >= len - 1 {
+                                self.scrub_timeline_internal(0);
+                                self.tl_play_f = 0.0;
+                            } else {
+                                self.tl_play_f = cur as f32;
+                            }
+                            self.tl_playing = true;
+                            self.last_frame_instant = Instant::now();
+                        }
+                    } else {
+                        self.tl_playing = false;
+                    }
+                }
+            }
             "tl_resume" => {
+                self.tl_playing = false;
                 if self.is_3d() {
                     self.timeline3d.commit_branch(&mut self.world3d);
                 } else {
@@ -1556,8 +1604,15 @@ impl AppState {
         self.bump();
     }
 
-    pub fn scrub_timeline(&mut self, idx: usize) {
-        self.paused = true;
+    fn active_timeline_info(&self) -> (usize, Option<usize>) {
+        if self.is_3d() {
+            (self.timeline3d.keyframes.len(), self.timeline3d.active_index)
+        } else {
+            (self.timeline.keyframes.len(), self.timeline.active_index)
+        }
+    }
+
+    fn scrub_timeline_internal(&mut self, idx: usize) {
         if self.is_3d() && !self.timeline3d.keyframes.is_empty() {
             let t = idx.min(self.timeline3d.keyframes.len() - 1);
             self.timeline3d.scrub_to(t, &mut self.world3d);
@@ -1565,6 +1620,29 @@ impl AppState {
             let t = idx.min(self.timeline.keyframes.len() - 1);
             self.timeline.scrub_to(t, &mut self.world);
         }
+    }
+
+    fn advance_timeline_replay(&mut self, wall_dt: f32) {
+        let (len, active) = self.active_timeline_info();
+        if len <= 1 {
+            self.tl_playing = false;
+            return;
+        }
+        self.tl_play_f += wall_dt * 12.0 * self.tl_speed;
+        let target = (self.tl_play_f.floor() as usize).min(len - 1);
+        if active != Some(target) {
+            self.scrub_timeline_internal(target);
+        }
+        if target >= len - 1 {
+            self.tl_play_f = (len - 1) as f32;
+            self.tl_playing = false;
+        }
+    }
+
+    pub fn scrub_timeline(&mut self, idx: usize) {
+        self.paused = true;
+        self.tl_playing = false;
+        self.scrub_timeline_internal(idx);
     }
 
     pub fn step_timeline(&mut self, delta: i32) {
@@ -1575,14 +1653,9 @@ impl AppState {
         if self.phase != SimPhase::Running {
             return;
         }
-        if self.is_3d() && !self.timeline3d.keyframes.is_empty() {
-            let len = self.timeline3d.keyframes.len();
-            let cur = self.timeline3d.active_index.unwrap_or(len - 1);
-            let next = (cur as isize + delta as isize).clamp(0, len as isize - 1) as usize;
-            self.scrub_timeline(next);
-        } else if !self.is_3d() && !self.timeline.keyframes.is_empty() {
-            let len = self.timeline.keyframes.len();
-            let cur = self.timeline.active_index.unwrap_or(len - 1);
+        let (len, active) = self.active_timeline_info();
+        if len > 0 {
+            let cur = active.unwrap_or(len - 1);
             let next = (cur as isize + delta as isize).clamp(0, len as isize - 1) as usize;
             self.scrub_timeline(next);
         }
@@ -2427,6 +2500,10 @@ impl AppState {
             self.substep_accum = (self.substep_accum - total_steps as f32).clamp(0.0, 1.0);
             self.advance_physics_steps_chunked(total_steps, dt_mult);
             self.physics_ms = 0.85 * self.physics_ms + 0.15 * (t0.elapsed().as_secs_f32() * 1000.0);
+        } else if self.phase == SimPhase::Running && self.paused && self.tl_playing {
+            self.physics_ms *= 0.9;
+            let dt = self.wall_dt_last;
+            self.advance_timeline_replay(dt);
         } else {
             self.physics_ms *= 0.9;
         }
@@ -2637,11 +2714,7 @@ impl AppState {
                 (self.active_world_len(), self.active_time_us(), 0, 0, false, 0.0, String::new(), self.bake_fps)
             };
 
-        let (tl_len, tl_active) = if self.is_3d() {
-            (self.timeline3d.keyframes.len(), self.timeline3d.active_index)
-        } else {
-            (self.timeline.keyframes.len(), self.timeline.active_index)
-        };
+        let (tl_len, tl_active) = self.active_timeline_info();
         let tl_idx = tl_active.unwrap_or_else(|| tl_len.saturating_sub(1));
 
         let (hist, det, spall, melt): (&[TelemetrySample], usize, usize, usize) = if self.is_3d() {
@@ -3025,6 +3098,7 @@ impl AppState {
             tl_idx,
             tl_len,
             tl_branched: tl_active.is_some(),
+            tl_playing: self.tl_playing,
             peak_p_gpa,
             peak_v_kms,
             det,
@@ -3522,6 +3596,7 @@ impl AppState {
         self.cancel_bake_job();
         self.phase = SimPhase::Staging;
         self.paused = false;
+        self.tl_playing = false;
         self.canvas_drag = None;
         self.last_laser_2d = None;
         self.last_laser_3d = None;
@@ -3822,6 +3897,7 @@ impl AppState {
     }
 
     fn exit_baked_playback(&mut self) {
+        self.tl_playing = false;
         self.phase = if self.active_time_us() > 0.0 {
             self.paused = true;
             SimPhase::Running
@@ -4187,5 +4263,48 @@ mod tests {
         assert_eq!(u32::from_le_bytes(grid[4..8].try_into().unwrap()), 8);
         assert_eq!(grid[8], 255);
         assert_eq!(grid[8 + 8 + 2], MaterialId::Copper as u8);
+    }
+
+    #[test]
+    fn test_timeline_replay_controls() {
+        let mut s = AppState::new();
+        s.phase = SimPhase::Running;
+        s.paused = false;
+        s.timeline.keyframes.clear();
+        for k in 0..5 {
+            s.world.time_us = k as f32;
+            s.timeline.keyframes.push(s.world.capture_snapshot());
+        }
+
+        // Starting replay from latest live frame pauses live sim and rewinds to KF 0
+        s.transport("tl_play_toggle");
+        assert!(s.paused);
+        assert!(s.tl_playing);
+        assert_eq!(s.timeline.active_index, Some(0));
+
+        // Speed updates clamp and control replay step progression
+        s.update_settings(SettingsPatch { tl_speed: Some(2.0), ..Default::default() });
+        assert!((s.tl_speed - 2.0).abs() < 1e-6);
+
+        s.advance_timeline_replay(0.05); // 0.05 * 12.0 * 2.0 = 1.2 -> KF 1
+        assert!(s.tl_playing);
+        assert_eq!(s.timeline.active_index, Some(1));
+        assert!((s.world.time_us - 1.0).abs() < 1e-6);
+
+        // Advances cleanly to final keyframe and auto-pauses replay (keeps live sim paused)
+        for _ in 0..4 {
+            s.advance_timeline_replay(0.05);
+        }
+        assert!(!s.tl_playing);
+        assert!(s.paused);
+        assert_eq!(s.timeline.active_index, Some(4));
+
+        // Pressing replay again at end rewinds to 0; manual scrub stops replay
+        s.transport("tl_play_toggle");
+        assert!(s.tl_playing);
+        assert_eq!(s.timeline.active_index, Some(0));
+        s.scrub_timeline(2);
+        assert!(!s.tl_playing);
+        assert_eq!(s.timeline.active_index, Some(2));
     }
 }
