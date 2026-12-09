@@ -1,32 +1,31 @@
 :root {
   --bg-void: #060911;
   --glass-bg: linear-gradient(
-    158deg,
-    rgba(255, 255, 255, 0.145) 0%,
-    rgba(195, 222, 255, 0.068) 38%,
-    rgba(18, 28, 48, 0.42) 100%
+    148deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(190, 224, 255, 0.075) 36%,
+    rgba(14, 22, 40, 0.56) 100%
   );
   --glass-bg-deep: linear-gradient(
-    162deg,
-    rgba(255, 255, 255, 0.13) 0%,
-    rgba(165, 200, 255, 0.055) 30%,
-    rgba(11, 17, 30, 0.56) 100%
+    158deg,
+    rgba(255, 255, 255, 0.135) 0%,
+    rgba(165, 200, 255, 0.06) 28%,
+    rgba(10, 16, 29, 0.66) 100%
   );
   --glass-bg-violet: linear-gradient(
-    158deg,
-    rgba(216, 180, 254, 0.19) 0%,
-    rgba(139, 92, 246, 0.10) 42%,
-    rgba(22, 16, 44, 0.56) 100%
+    152deg,
+    rgba(216, 180, 254, 0.21) 0%,
+    rgba(139, 92, 246, 0.11) 42%,
+    rgba(22, 16, 44, 0.66) 100%
   );
-  --glass-stroke: rgba(255, 255, 255, 0.22);
+  --glass-stroke: rgba(255, 255, 255, 0.23);
   --glass-stroke-soft: rgba(255, 255, 255, 0.12);
   --glass-shadow:
-    0 20px 52px rgba(0, 0, 0, 0.52),
-    0 4px 14px rgba(0, 0, 0, 0.30),
-    inset 0 1px 0 rgba(255, 255, 255, 0.46),
-    inset 0 -1px 0 rgba(145, 205, 255, 0.18),
-    inset 1px 0 0 rgba(255, 255, 255, 0.18);
-  --glass-blur: blur(26px) saturate(205%) brightness(1.10) contrast(1.03);
+    0 16px 42px rgba(0, 0, 0, 0.48),
+    0 3px 10px rgba(0, 0, 0, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.44),
+    inset 0 -1px 0 rgba(135, 205, 255, 0.16);
+  --glass-blur: blur(12px) saturate(160%) brightness(1.06);
   --text: #f1f6ff;
   --text-sec: rgba(219, 232, 252, 0.80);
   --text-dim: rgba(176, 198, 230, 0.58);
@@ -102,52 +101,21 @@ html, body {
   backdrop-filter: var(--glass-blur);
   border: 1px solid var(--glass-stroke);
   box-shadow: var(--glass-shadow);
-  isolation: isolate;
 }
 
-/* Chromatic refractive edge sheen along top-left & bottom-right glass rim */
-.glass::before {
-  content: "";
-  position: absolute;
-  inset: -1px;
-  border-radius: inherit;
-  padding: 1px;
+/* Lightweight opaque-frosted glass for high-frequency HUD widgets & tooltips */
+.glass-lite {
   background: linear-gradient(
-    132deg,
-    rgba(255, 255, 255, 0.62) 0%,
-    rgba(130, 224, 255, 0.34) 22%,
-    rgba(255, 255, 255, 0.06) 50%,
-    rgba(196, 152, 255, 0.28) 78%,
-    rgba(255, 255, 255, 0.38) 100%
+    155deg,
+    rgba(30, 44, 72, 0.88) 0%,
+    rgba(13, 20, 35, 0.92) 48%,
+    rgba(8, 12, 22, 0.95) 100%
   );
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-  pointer-events: none;
-  z-index: 2;
-}
-
-/* Cursor-tracked liquid caustic lens gloss */
-.glass::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: radial-gradient(
-    260px circle at var(--mx, 28%) var(--my, -15%),
-    rgba(255, 255, 255, 0.14),
-    rgba(160, 220, 255, 0.03) 45%,
-    transparent 72%
-  );
-  pointer-events: none;
-  z-index: 1;
-  opacity: 0.85;
-}
-
-.glass > * {
-  position: relative;
-  z-index: 3;
+  border: 1px solid rgba(175, 215, 255, 0.24);
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1px 0 rgba(110, 190, 255, 0.14);
 }
 
 .glass-panel {
@@ -194,7 +162,7 @@ html, body {
 
 .glass-status {
   border-radius: 999px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.095), rgba(8, 13, 24, 0.54));
+  background: linear-gradient(180deg, rgba(22, 33, 55, 0.88), rgba(8, 13, 24, 0.94));
 }
 
 /* ==========================================================================
@@ -763,11 +731,16 @@ body.drawer-collapsed #gauge-hud { left: 14px; }
 }
 .probe-card {
   position: fixed;
-  width: 188px;
-  padding: 7px 9px;
+  left: 0;
+  top: 0;
+  width: 196px;
+  padding: 8px 10px;
   border-radius: 13px;
-  font: 500 10px/1.36 var(--font-mono);
-  color: var(--text);
+  border-color: rgba(110, 224, 255, 0.54);
+  font: 500 10.2px/1.38 var(--font-mono);
+  color: #f3f8ff;
+  will-change: transform;
+  contain: layout style;
 }
 .probe-card.pinned { border-color: rgba(251, 191, 73, 0.72); }
 .probe-head {

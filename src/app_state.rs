@@ -297,9 +297,7 @@ pub fn encode_frame_packet(
     out.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
     out.extend_from_slice(meta_json);
     if let Some(px) = pixels {
-        for c in px {
-            out.extend_from_slice(&c.0);
-        }
+        out.extend_from_slice(bytemuck::cast_slice(px));
     }
     out
 }
@@ -2434,10 +2432,23 @@ impl AppState {
         }
         self.update_camera_tracking(wall_dt.min(0.1));
 
-        let rw = width.clamp(64, 2560);
-        let rh = height.clamp(64, 1600);
-        self.vp_w = rw as f32;
-        self.vp_h = rh as f32;
+        let vp_w = (width as f32).clamp(64.0, 3840.0);
+        let vp_h = (height as f32).clamp(64.0, 2160.0);
+        self.vp_w = vp_w;
+        self.vp_h = vp_h;
+        // Cap software raster + IPC bandwidth cleanly at ~1.05 MP while preserving 1:1 on <=1280x820 windows.
+        let area = vp_w * vp_h;
+        let render_scale = if area > 1_050_000.0 {
+            (1_050_000.0 / area).sqrt()
+        } else {
+            1.0
+        };
+        let rw = (vp_w * render_scale).round().clamp(64.0, 2048.0) as usize;
+        let rh = (vp_h * render_scale).round().clamp(64.0, 1440.0) as usize;
+        let cam_2d_scaled = Camera2D {
+            center: self.cam.center,
+            zoom: self.cam.zoom * (rw as f32 / vp_w),
+        };
 
         let mut frame_updated = false;
         if !self.is_in_cad() {
@@ -2449,7 +2460,7 @@ impl AppState {
                             let cam_bits = if anim.is_3d {
                                 cam3_bits(&self.cam3d)
                             } else {
-                                [self.cam.center.x.to_bits(), self.cam.center.y.to_bits(), self.cam.zoom.to_bits(), 0, 0, 0]
+                                [cam_2d_scaled.center.x.to_bits(), cam_2d_scaled.center.y.to_bits(), cam_2d_scaled.zoom.to_bits(), 0, 0, 0]
                             };
                             let key = ViewportRenderKeyBaked {
                                 anim_id: self.baked_anim_id,
@@ -2482,7 +2493,7 @@ impl AppState {
                                         },
                                     );
                                 } else {
-                                    self.baked_canvas.render_2d(frame, anim.dx, &self.cam, rw, rh, self.show_starfield);
+                                    self.baked_canvas.render_2d(frame, anim.dx, &cam_2d_scaled, rw, rh, self.show_starfield);
                                 }
                                 self.render_ms = 0.85 * self.render_ms + 0.15 * (t_ren.elapsed().as_secs_f32() * 1000.0);
                                 self.last_key_baked = Some(key);
@@ -2544,9 +2555,9 @@ impl AppState {
                         world_len: self.world.len(),
                         width: rw,
                         height: rh,
-                        cx: self.cam.center.x.to_bits(),
-                        cy: self.cam.center.y.to_bits(),
-                        zoom: self.cam.zoom.to_bits(),
+                        cx: cam_2d_scaled.center.x.to_bits(),
+                        cy: cam_2d_scaled.center.y.to_bits(),
+                        zoom: cam_2d_scaled.zoom.to_bits(),
                         vis_idx: Self::vis_index(self.vis_mode),
                         trails,
                         stars: self.show_starfield,
@@ -2555,7 +2566,7 @@ impl AppState {
                         let t_ren = Instant::now();
                         self.canvas.render_with_opts(
                             &self.world,
-                            &self.cam,
+                            &cam_2d_scaled,
                             rw,
                             rh,
                             self.vis_mode,
@@ -2581,7 +2592,7 @@ impl AppState {
             }
         }
 
-        let meta = self.build_frame_meta(rw as f32, rh as f32);
+        let meta = self.build_frame_meta(vp_w, vp_h);
         let meta_bytes = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{}".to_vec());
         if frame_updated {
             let px: &[Color32] = match self.phase {

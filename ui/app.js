@@ -38,6 +38,24 @@ let cadDeployAngle = 0;
 let sceneSaveName = "Custom_Armor_Range";
 let matByIdx = new Map();
 let imgDataCache = null;
+let pendingMove = null;
+let simDragging = false;
+let loopRunning = false;
+let idleTimer = null;
+let lastOvSig = "";
+const probeNodes = [0, 1].map((i) => {
+  const root = $(`probe-${i}`);
+  return {
+    root,
+    head: root.querySelector(".probe-head"),
+    l1: root.querySelector(".probe-l1"),
+    l2: root.querySelector(".probe-l2"),
+    l3: root.querySelector(".probe-l3"),
+    vis: false,
+    key: "",
+    pos: "",
+  };
+});
 
 const simCv = $("sim-canvas");
 const simCtx = simCv.getContext("2d", { alpha: false });
@@ -77,12 +95,25 @@ function activeCadKind(st = state) {
 async function patchSettings(patch, rebuildDrawer = true) {
   const next = await invoke("update_settings", { patch });
   applyState(next, rebuildDrawer);
+  wakeLoop();
 }
 
 async function runTransport(action) {
   const next = await invoke("transport", { action });
   applyState(next, true);
   if (isInCad(next)) await cad.sync(activeCadKind(next));
+  wakeLoop();
+}
+
+function wakeLoop() {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  if (!loopRunning) {
+    loopRunning = true;
+    requestAnimationFrame(frameLoop);
+  }
 }
 
 function buildMatOptions(selectedIdx) {
@@ -294,7 +325,7 @@ function renderDock() {
       <button id="dk-cut" class="gbtn btn-sm ${state.cutaway_3d ? "active" : ""}">✂ Cutaway</button>
       ${state.cutaway_3d ? `<input id="dk-cutz" type="range" min="-28" max="28" step="0.2" value="${state.cutaway_z}" style="width:94px"/><span class="mono" id="dk-cutz-v">${state.cutaway_z.toFixed(1)}</span>` : ""}
     `;
-    row3d.querySelectorAll("[data-vp3]").forEach((b) => (b.onclick = () => invoke("apply_view_preset_3d", { idx: +b.dataset.vp3 })));
+    row3d.querySelectorAll("[data-vp3]").forEach((b) => (b.onclick = () => invoke("apply_view_preset_3d", { idx: +b.dataset.vp3 }).then(wakeLoop)));
     $("dk-grid").onclick = () => patchSettings({ show_grid_3d: !state.show_grid_3d }, false);
     $("dk-cut").onclick = () => patchSettings({ cutaway_3d: !state.cutaway_3d }, false);
     if (state.cutaway_3d) {
@@ -994,8 +1025,24 @@ function renderScenarioGrid() {
 // ============================================================================
 // REAL-TIME BINARY FRAME LOOP & HUD UPDATE
 // ============================================================================
+function overlaySignature(meta, w, h, drawer) {
+  if (meta.phase === "running" && !meta.paused) return "";
+  return JSON.stringify([
+    w, h, drawer, meta.phase, meta.scene_rev,
+    meta.handles, meta.trajs, meta.drag_preview,
+    meta.laser, meta.grav_well, meta.vectors,
+    meta.caliper, meta.gauges?.markers, meta.triad,
+  ]);
+}
+
 async function frameLoop() {
   try {
+    if (pendingMove && !isInCad()) {
+      const m = pendingMove;
+      pendingMove = null;
+      await invoke("pointer_move", m);
+    }
+
     const w = Math.max(64, Math.round(simCv.clientWidth || window.innerWidth));
     const h = Math.max(64, Math.round(simCv.clientHeight || window.innerHeight));
     const force = forceNextFrame;
@@ -1020,13 +1067,15 @@ async function frameLoop() {
     }
 
     if (!isInCad()) {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (ovCv.width !== Math.round(w * dpr) || ovCv.height !== Math.round(h * dpr)) {
-        ovCv.width = Math.round(w * dpr);
-        ovCv.height = Math.round(h * dpr);
+      const sig = overlaySignature(meta, w, h, drawerOpen);
+      if (sig === "" || sig !== lastOvSig) {
+        lastOvSig = sig;
+        if (ovCv.width !== w || ovCv.height !== h) {
+          ovCv.width = w;
+          ovCv.height = h;
+        }
+        drawViewportOverlays(ovCtx, w, h, meta, drawerOpen);
       }
-      ovCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawViewportOverlays(ovCtx, w, h, meta, drawerOpen);
     }
 
     updateLiveHud(meta, w, h);
@@ -1038,7 +1087,21 @@ async function frameLoop() {
   } catch (err) {
     console.error("tick_frame error:", err);
   }
-  requestAnimationFrame(frameLoop);
+
+  const active = Boolean(
+    pendingMove || simDragging || lastMeta?.bake || lastMeta?.toast ||
+    (lastMeta?.phase === "running" && !lastMeta?.paused) ||
+    (lastMeta?.phase === "baked" && lastMeta?.baked_playing)
+  );
+  if (active) {
+    requestAnimationFrame(frameLoop);
+  } else {
+    loopRunning = false;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      wakeLoop();
+    }, 55);
+  }
 }
 
 function updateLiveHud(meta, vw, vh) {
@@ -1112,21 +1175,42 @@ function updateLiveHud(meta, vw, vh) {
     }
   }
 
-  // Particle inspector probe cards
-  const pl = $("probe-layer");
-  if (!inCad && meta.probes?.length) {
-    pl.innerHTML = meta.probes.map((p) => {
-      const left = Math.min(vw - 202, Math.max(12, p.sx + 14));
-      const top = Math.min(vh - 140, Math.max(68, p.sy - 26));
-      return `<div class="glass probe-card ${p.pinned ? "pinned" : ""}" style="left:${left}px;top:${top}px">
-        <div class="probe-head">${p.pinned ? "📌 " : ""}#${p.idx} ${esc(p.mat)}${p.det_state === 2 ? " [GAS]" : ""}</div>
-        <div>|v| ${p.speed_kms.toFixed(2)} km/s · ρ ${p.rho.toFixed(2)}</div>
-        <div>P ${p.press_gpa >= 0 ? "+" : ""}${p.press_gpa.toFixed(2)} GPa · T ${Math.round(p.temp_k)} K</div>
-        <div>Dmg ${p.damage_pct.toFixed(0)}% · εp ${p.strain.toFixed(3)}</div>
-      </div>`;
-    }).join("");
-  } else if (pl.childElementCount) {
-    pl.innerHTML = "";
+  // Pooled particle inspector probe cards (reuse DOM + transform3d for crisp zero-flicker text)
+  const probes = (!inCad && meta.probes?.length) ? meta.probes : [];
+  for (let i = 0; i < probeNodes.length; i++) {
+    const slot = probeNodes[i];
+    const p = probes[i];
+    if (!p) {
+      if (slot.vis) {
+        slot.root.classList.add("hidden");
+        slot.vis = false;
+      }
+      continue;
+    }
+    if (!slot.vis) {
+      slot.root.classList.remove("hidden");
+      slot.vis = true;
+    }
+    slot.root.classList.toggle("pinned", Boolean(p.pinned));
+    const headTxt = `${p.pinned ? "📌 " : ""}#${p.idx} ${p.mat}${p.det_state === 2 ? " [GAS]" : ""}`;
+    const l1Txt = `|v| ${p.speed_kms.toFixed(2)} km/s · ρ ${p.rho.toFixed(2)}`;
+    const l2Txt = `P ${p.press_gpa >= 0 ? "+" : ""}${p.press_gpa.toFixed(2)} GPa · T ${Math.round(p.temp_k)} K`;
+    const l3Txt = `Dmg ${p.damage_pct.toFixed(0)}% · εp ${p.strain.toFixed(3)}`;
+    const key = `${headTxt}|${l1Txt}|${l2Txt}|${l3Txt}`;
+    if (slot.key !== key) {
+      slot.key = key;
+      slot.head.textContent = headTxt;
+      slot.l1.textContent = l1Txt;
+      slot.l2.textContent = l2Txt;
+      slot.l3.textContent = l3Txt;
+    }
+    const left = Math.round(Math.min(vw - 210, Math.max(12, p.sx + 16)));
+    const top = Math.round(Math.min(vh - 144, Math.max(68, p.sy - 28)));
+    const tf = `translate3d(${left}px, ${top}px, 0)`;
+    if (slot.pos !== tf) {
+      slot.pos = tf;
+      slot.root.style.transform = tf;
+    }
   }
 
   // Bottom progress / zero-lag baked player / timeline bar
@@ -1216,24 +1300,16 @@ function updateLiveHud(meta, vw, vh) {
 // GLOBAL EVENTS, POINTER INPUT & LIQUID SPECULAR TRACKING
 // ============================================================================
 function bindGlobalControls() {
-  // Subtle cursor-following caustic highlight across glass panels
-  window.addEventListener("pointermove", (e) => {
-    const el = e.target?.closest?.(".glass");
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    el.style.setProperty("--mx", `${e.clientX - r.left}px`);
-    el.style.setProperty("--my", `${e.clientY - r.top}px`);
-  }, { passive: true });
-
   $("btn-drawer").onclick = () => {
     drawerOpen = !drawerOpen;
     document.body.classList.toggle("drawer-collapsed", !drawerOpen);
     $("btn-drawer").classList.toggle("active", drawerOpen);
-    if (isInCad()) cad.render();
+    lastOvSig = "";
+    if (isInCad()) cad.render(); else wakeLoop();
   };
 
   $("seg-dim").querySelectorAll("button").forEach((b) => {
-    b.onclick = () => invoke("set_sim_dimension", { dim: b.dataset.dim }).then(applyState);
+    b.onclick = () => invoke("set_sim_dimension", { dim: b.dataset.dim }).then((s) => { applyState(s, true); wakeLoop(); });
   });
   $("seg-tab").querySelectorAll("button").forEach((b) => {
     b.onclick = () => patchSettings({ tab: b.dataset.tab }, true);
@@ -1241,7 +1317,7 @@ function bindGlobalControls() {
   $("seg-res").querySelectorAll("button").forEach((b) => {
     b.onclick = () => patchSettings({ resolution: b.dataset.res }, true);
   });
-  $("sel-preset").onchange = (e) => invoke("load_preset", { idx: +e.target.value }).then(applyState);
+  $("sel-preset").onchange = (e) => invoke("load_preset", { idx: +e.target.value }).then((s) => { applyState(s, true); wakeLoop(); });
 
   $("btn-play").onclick = () => runTransport("play_toggle");
   $("btn-step").onclick = () => runTransport("step");
@@ -1266,60 +1342,58 @@ function bindGlobalControls() {
 
   // Bottom scrubber bars
   $("btn-bake-cancel").onclick = () => runTransport("cancel_bake");
-  $("bp-first").onclick = () => invoke("scrub_baked", { idx: 0 });
-  $("bp-prev").onclick = () => invoke("step_timeline", { delta: -1 });
+  $("bp-first").onclick = () => invoke("scrub_baked", { idx: 0 }).then(wakeLoop);
+  $("bp-prev").onclick = () => invoke("step_timeline", { delta: -1 }).then(wakeLoop);
   $("bp-play").onclick = () => runTransport("play_toggle");
-  $("bp-next").onclick = () => invoke("step_timeline", { delta: 1 });
-  $("bp-last").onclick = () => invoke("scrub_baked", { idx: Math.max(0, (lastMeta?.baked_len || 1) - 1) });
+  $("bp-next").onclick = () => invoke("step_timeline", { delta: 1 }).then(wakeLoop);
+  $("bp-last").onclick = () => invoke("scrub_baked", { idx: Math.max(0, (lastMeta?.baked_len || 1) - 1) }).then(wakeLoop);
   $("bp-loop").onclick = () => patchSettings({ baked_loop: !state.baked_loop }, false);
-  $("bp-slider").oninput = (e) => invoke("scrub_baked", { idx: +e.target.value });
+  $("bp-slider").oninput = (e) => invoke("scrub_baked", { idx: +e.target.value }).then(wakeLoop);
   $("bp-speeds").querySelectorAll("button").forEach((b) => (b.onclick = () => patchSettings({ baked_speed: +b.dataset.spd }, false)));
   $("bp-mp4").onclick = () => runTransport("export_mp4");
   $("bp-rplay").onclick = () => runTransport("save_rplay");
   $("bp-html").onclick = () => runTransport("export_html");
   $("bp-exit").onclick = () => runTransport("exit_baked");
 
-  $("tl-first").onclick = () => invoke("scrub_timeline", { idx: 0 });
-  $("tl-prev").onclick = () => invoke("step_timeline", { delta: -1 });
-  $("tl-slider").oninput = (e) => invoke("scrub_timeline", { idx: +e.target.value });
-  $("tl-next").onclick = () => invoke("step_timeline", { delta: 1 });
-  $("tl-last").onclick = () => invoke("scrub_timeline", { idx: Math.max(0, (lastMeta?.tl_len || 1) - 1) });
+  $("tl-first").onclick = () => invoke("scrub_timeline", { idx: 0 }).then(wakeLoop);
+  $("tl-prev").onclick = () => invoke("step_timeline", { delta: -1 }).then(wakeLoop);
+  $("tl-slider").oninput = (e) => invoke("scrub_timeline", { idx: +e.target.value }).then(wakeLoop);
+  $("tl-next").onclick = () => invoke("step_timeline", { delta: 1 }).then(wakeLoop);
+  $("tl-last").onclick = () => invoke("scrub_timeline", { idx: Math.max(0, (lastMeta?.tl_len || 1) - 1) }).then(wakeLoop);
   $("tl-resume").onclick = () => runTransport("tl_resume");
   $("tl-gif").onclick = () => runTransport("replay_gif");
   $("tl-mp4").onclick = () => runTransport("export_mp4");
 
-  // Main continuum viewport pointer / wheel controls
+  // Main continuum viewport pointer / wheel controls (coalesced 1 pointermove per frame)
   simCv.addEventListener("contextmenu", (e) => e.preventDefault());
   simCv.addEventListener("wheel", (e) => {
     e.preventDefault();
     const r = simCv.getBoundingClientRect();
-    invoke("wheel_zoom", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, deltaY: e.deltaY });
+    invoke("wheel_zoom", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, deltaY: e.deltaY }).then(wakeLoop);
   }, { passive: false });
   simCv.addEventListener("pointerdown", (e) => {
+    simDragging = true;
     simCv.setPointerCapture(e.pointerId);
     const r = simCv.getBoundingClientRect();
-    invoke("pointer_down", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, button: e.button, shift: e.shiftKey, alt: e.altKey });
+    invoke("pointer_down", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, button: e.button, shift: e.shiftKey, alt: e.altKey }).then(wakeLoop);
   });
-  let moveQueued = null;
-  let moveScheduled = false;
   simCv.addEventListener("pointermove", (e) => {
     const r = simCv.getBoundingClientRect();
-    moveQueued = { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, shift: e.shiftKey };
-    if (moveScheduled) return;
-    moveScheduled = true;
-    queueMicrotask(() => {
-      const m = moveQueued;
-      moveQueued = null;
-      moveScheduled = false;
-      if (m) invoke("pointer_move", { x: m.x, y: m.y, w: m.w, h: m.h, shift: m.shift });
-    });
+    pendingMove = { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, shift: e.shiftKey };
+    wakeLoop();
   });
   simCv.addEventListener("pointerup", (e) => {
+    simDragging = false;
+    pendingMove = null;
     const r = simCv.getBoundingClientRect();
-    invoke("pointer_up", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height });
+    invoke("pointer_up", { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height }).then(wakeLoop);
   });
-  simCv.addEventListener("pointerleave", () => invoke("pointer_leave"));
-  window.addEventListener("resize", () => { forceNextFrame = true; if (isInCad()) cad.render(); });
+  simCv.addEventListener("pointercancel", () => { simDragging = false; pendingMove = null; });
+  simCv.addEventListener("pointerleave", () => {
+    pendingMove = null;
+    invoke("pointer_leave").then(wakeLoop);
+  });
+  window.addEventListener("resize", () => { forceNextFrame = true; lastOvSig = ""; if (isInCad()) cad.render(); else wakeLoop(); });
 
   // Keyboard shortcuts matching rssim studio bindings
   window.addEventListener("keydown", (e) => {
@@ -1371,8 +1445,8 @@ function bindGlobalControls() {
     else if (k === "x") patchSettings({ active_tool: "blast" }, false);
     else if (e.key === "[") patchSettings({ tool_radius: Math.max(0.8, state.tool_radius - 0.6) }, false);
     else if (e.key === "]") patchSettings({ tool_radius: Math.min(22.0, state.tool_radius + 0.6) }, false);
-    else if (e.key === "ArrowLeft") invoke("step_timeline", { delta: -1 });
-    else if (e.key === "ArrowRight") invoke("step_timeline", { delta: 1 });
+    else if (e.key === "ArrowLeft") invoke("step_timeline", { delta: -1 }).then(wakeLoop);
+    else if (e.key === "ArrowRight") invoke("step_timeline", { delta: 1 }).then(wakeLoop);
     else if (e.key === "Delete") runTransport("delete_selected");
     else if (e.key >= "1" && e.key <= "8") patchSettings({ vis_idx: +e.key - 1 }, true);
   });
@@ -1387,7 +1461,7 @@ async function boot() {
   bindGlobalControls();
   const initial = await invoke("get_state");
   applyState(initial, true);
-  requestAnimationFrame(frameLoop);
+  wakeLoop();
 }
 
 boot();

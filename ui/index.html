@@ -85,7 +85,7 @@
   </div>
 
   <!-- Floating Quantitative Colorbar -->
-  <div id="colorbar" class="glass glass-chip hidden">
+  <div id="colorbar" class="glass-lite glass-chip hidden">
     <div id="cb-title" class="cb-title"></div>
     <div id="cb-grad" class="cb-grad"></div>
     <div class="cb-ticks">
@@ -96,7 +96,7 @@
   </div>
 
   <!-- Floating Witness Gauge Oscilloscope -->
-  <div id="gauge-hud" class="glass glass-card-float hidden">
+  <div id="gauge-hud" class="glass-lite glass-card-float hidden">
     <div class="hud-head">
       <span id="gauge-title">WITNESS OSCILLOSCOPE</span>
       <button id="btn-gauge-clear" class="mini-x" title="Clear gauges">×</button>
@@ -106,7 +106,7 @@
   </div>
 
   <!-- Floating Live Telemetry Energy / Pressure Sparkline -->
-  <div id="telem-hud" class="glass glass-card-float hidden">
+  <div id="telem-hud" class="glass-lite glass-card-float hidden">
     <div class="hud-head">
       <span>ENERGY &amp; SHOCK</span>
       <span id="telem-peaks" class="mono dim"></span>
@@ -120,8 +120,21 @@
     </div>
   </div>
 
-  <!-- Floating Particle Inspector Cards -->
-  <div id="probe-layer"></div>
+  <!-- Floating Particle Inspector Cards (pooled for zero-allocation crisp hover) -->
+  <div id="probe-layer">
+    <div id="probe-0" class="glass-lite probe-card hidden">
+      <div class="probe-head"></div>
+      <div class="probe-l1"></div>
+      <div class="probe-l2"></div>
+      <div class="probe-l3"></div>
+    </div>
+    <div id="probe-1" class="glass-lite probe-card hidden">
+      <div class="probe-head"></div>
+      <div class="probe-l1"></div>
+      <div class="probe-l2"></div>
+      <div class="probe-l3"></div>
+    </div>
+  </div>
 
   <!-- Floating Empty-Space Liquid Glass Welcome Launcher -->
   <div id="welcome-card" class="glass glass-modal welcome hidden">
@@ -184,13 +197,13 @@
   </div>
 
   <!-- Baked Watermark Badge -->
-  <div id="baked-watermark" class="glass glass-chip glass-violet hidden"></div>
+  <div id="baked-watermark" class="glass-lite glass-chip glass-violet hidden"></div>
 
   <!-- Transient Toast Notification -->
-  <div id="toast" class="glass glass-pill toast hidden"></div>
+  <div id="toast" class="glass-lite glass-pill toast hidden"></div>
 
   <!-- Compact Bottom Floating Status Strip -->
-  <footer id="status-bar" class="glass glass-status">
+  <footer id="status-bar" class="glass-lite glass-status">
     <div class="bar-group">
       <span id="st-phase" class="pill pill-emerald">• STAGING</span>
       <span id="st-tool" class="pill pill-neutral">Interact (Q)</span>
