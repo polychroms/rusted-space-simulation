@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use eframe::egui::Color32;
+use crate::color::Color32;
 use glam::Vec2;
 
 use crate::materials::MaterialId;

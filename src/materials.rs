@@ -311,6 +311,7 @@ impl MaterialProps {
     pub fn det_speed_kms(&self) -> f32 {
         self.detonation_vel * 10.0
     }
+    #[allow(dead_code)]
     pub fn init_gpa(&self) -> f32 {
         self.initiation_pressure * 100.0
     }

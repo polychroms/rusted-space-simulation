@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rusted Space Simulation</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Full-bleed edge-to-edge continuum viewport behind every floating glass surface -->
+  <div id="stage">
+    <canvas id="sim-canvas"></canvas>
+    <canvas id="overlay-canvas"></canvas>
+    <canvas id="cad-canvas" class="hidden"></canvas>
+  </div>
+
+  <!-- Top Floating Liquid Glass Command Capsule -->
+  <header id="top-bar" class="glass glass-bar">
+    <div class="bar-group">
+      <button id="btn-drawer" class="gbtn icon-btn active" title="Toggle Inspector Panel (Tab)">☰</button>
+      <div class="brand">
+        <span class="brand-name">RSSIM</span>
+        <span id="brand-ver" class="pill pill-cyan">v1.1.0</span>
+      </div>
+
+      <div class="seg" id="seg-dim" title="Switch 2D / 3D Continuum Physics (F3)">
+        <button data-dim="2d" class="active">2D</button>
+        <button data-dim="3d">3D</button>
+      </div>
+
+      <div class="seg" id="seg-tab">
+        <button data-tab="targets">Targets</button>
+        <button data-tab="projectiles">Projectiles</button>
+        <button data-tab="simulation" class="active">Simulation</button>
+      </div>
+    </div>
+
+    <div class="bar-sep"></div>
+
+    <div class="bar-group">
+      <button id="btn-play" class="gbtn btn-emerald" title="Start / Pause (Space)">▶ Launch</button>
+      <button id="btn-step" class="gbtn hidden" title="Advance 1 CFL substep (S)">⏭ Step</button>
+      <button id="btn-edit" class="gbtn hidden" title="Reset to staging / Exit replay (R)">↺ Edit</button>
+      <button id="btn-undo" class="gbtn icon-btn" title="Undo (Ctrl+Z)">↩</button>
+      <button id="btn-redo" class="gbtn icon-btn" title="Redo (Ctrl+Y)">↪</button>
+      <button id="btn-clear" class="gbtn" title="Clear scene (C)">Clear</button>
+      <button id="btn-fit" class="gbtn" title="Fit camera (F)">⌖ Fit</button>
+      <button id="btn-caliper" class="gbtn" title="Caliper &amp; RHAe analyzer (M)">RHAe</button>
+      <button id="btn-png" class="gbtn" title="Save lossless PNG (F12)">PNG</button>
+    </div>
+
+    <div class="bar-sep"></div>
+
+    <div class="bar-group">
+      <button id="btn-scenarios" class="gbtn btn-cyan-tint" title="Open Scenario Library">Scenarios</button>
+      <select id="sel-preset" class="gselect" title="Quick scenario switcher"></select>
+    </div>
+
+    <div class="bar-spacer"></div>
+
+    <div class="bar-group">
+      <div class="seg seg-compact" id="seg-res" title="Particle spacing resolution">
+        <button data-res="fast">Fast</button>
+        <button data-res="balanced" class="active">Balanced</button>
+        <button data-res="ultra">Ultra</button>
+        <button data-res="extreme">Extreme</button>
+      </div>
+      <span id="badge-gpu" class="pill pill-emerald">⚡ VK-GPU</span>
+      <button id="btn-help" class="gbtn icon-btn" title="Controls &amp; Solver Reference (F1)">?</button>
+    </div>
+  </header>
+
+  <!-- Floating Retractable Left Liquid Glass Workbench Drawer -->
+  <aside id="left-drawer" class="glass glass-panel">
+    <div id="drawer-scroll"></div>
+  </aside>
+
+  <!-- Floating Top-Center Viewport Quick Tool / Baked Dock -->
+  <div id="vp-dock-wrap">
+    <div id="vp-dock" class="glass glass-pill">
+      <div class="dock-row" id="dock-main-row"></div>
+      <div class="dock-row hidden" id="dock-3d-row"></div>
+      <div class="dock-row hidden" id="dock-tool-row"></div>
+    </div>
+  </div>
+
+  <!-- Floating Quantitative Colorbar -->
+  <div id="colorbar" class="glass glass-chip hidden">
+    <div id="cb-title" class="cb-title"></div>
+    <div id="cb-grad" class="cb-grad"></div>
+    <div class="cb-ticks">
+      <span id="cb-min"></span>
+      <span id="cb-mid"></span>
+      <span id="cb-max"></span>
+    </div>
+  </div>
+
+  <!-- Floating Witness Gauge Oscilloscope -->
+  <div id="gauge-hud" class="glass glass-card-float hidden">
+    <div class="hud-head">
+      <span id="gauge-title">WITNESS OSCILLOSCOPE</span>
+      <button id="btn-gauge-clear" class="mini-x" title="Clear gauges">×</button>
+    </div>
+    <canvas id="gauge-canvas" width="316" height="84"></canvas>
+    <div id="gauge-legend" class="hud-legend"></div>
+  </div>
+
+  <!-- Floating Live Telemetry Energy / Pressure Sparkline -->
+  <div id="telem-hud" class="glass glass-card-float hidden">
+    <div class="hud-head">
+      <span>ENERGY &amp; SHOCK</span>
+      <span id="telem-peaks" class="mono dim"></span>
+    </div>
+    <canvas id="telem-canvas" width="256" height="72"></canvas>
+    <div class="hud-legend">
+      <span style="color:#5eead4">━ KE</span>
+      <span style="color:#fbbf24">━ Thermal</span>
+      <span style="color:#f472b6">━ Peak P</span>
+      <span id="telem-det" class="mono dim"></span>
+    </div>
+  </div>
+
+  <!-- Floating Particle Inspector Cards -->
+  <div id="probe-layer"></div>
+
+  <!-- Floating Empty-Space Liquid Glass Welcome Launcher -->
+  <div id="welcome-card" class="glass glass-modal welcome hidden">
+    <div class="welcome-eyebrow">CONTINUUM SHOCK &amp; ASTROPHYSICS STUDIO</div>
+    <h1>Rusted Space Simulation</h1>
+    <p>2D &amp; 3D Vulkan GPU elasto-plastic impact, shaped-charge detonation, orbital hydrocode, and zero-lag pre-rendered movable playback.</p>
+    <div class="welcome-grid" id="welcome-presets"></div>
+    <div class="welcome-actions">
+      <button id="w-browse" class="gbtn btn-cyan-tint">Browse All 19 Scenarios</button>
+      <button id="w-cad-proj" class="gbtn">Warhead Blueprint CAD</button>
+      <button id="w-cad-tgt" class="gbtn">Armor Blueprint CAD</button>
+      <button id="w-mode-3d" class="gbtn btn-violet-tint">Enter 3D Mode</button>
+    </div>
+  </div>
+
+  <!-- Floating Bake Progress / Baked Zero-Lag Player / Live Timeline Scrubber -->
+  <div id="bottom-tray">
+    <div id="bar-bake" class="glass glass-pill glass-violet hidden">
+      <span id="bake-label" class="pill-title violet">BAKING</span>
+      <div class="prog-track"><div id="bake-fill" class="prog-fill"></div></div>
+      <span id="bake-stat" class="mono"></span>
+      <button id="btn-bake-cancel" class="gbtn btn-sm">Cancel (Esc)</button>
+    </div>
+
+    <div id="bar-baked" class="glass glass-pill glass-violet hidden">
+      <span id="baked-tag" class="pill-title violet">MOVABLE PLAYER</span>
+      <button id="bp-first" class="gbtn btn-sm icon-btn" title="First frame">⏮</button>
+      <button id="bp-prev" class="gbtn btn-sm icon-btn" title="Previous frame (←)">◀</button>
+      <button id="bp-play" class="gbtn btn-sm btn-emerald icon-btn" title="Play / Pause (Space)">⏸</button>
+      <button id="bp-next" class="gbtn btn-sm icon-btn" title="Next frame (→)">▶</button>
+      <button id="bp-last" class="gbtn btn-sm icon-btn" title="Last frame">⏭</button>
+      <button id="bp-loop" class="gbtn btn-sm active" title="Loop playback">Loop</button>
+      <input id="bp-slider" type="range" min="0" max="0" value="0" class="scrub-slider" />
+      <span id="bp-stat" class="mono stat-tight"></span>
+      <div class="seg seg-compact" id="bp-speeds">
+        <button data-spd="0.25">0.25×</button>
+        <button data-spd="0.5">0.5×</button>
+        <button data-spd="1" class="active">1×</button>
+        <button data-spd="2">2×</button>
+      </div>
+      <div class="bar-sep"></div>
+      <button id="bp-mp4" class="gbtn btn-sm btn-cyan-tint">MP4</button>
+      <button id="bp-rplay" class="gbtn btn-sm">.rplay</button>
+      <button id="bp-html" class="gbtn btn-sm">HTML</button>
+      <button id="bp-exit" class="gbtn btn-sm">↩ Live</button>
+    </div>
+
+    <div id="bar-timeline" class="glass glass-pill hidden">
+      <span id="tl-tag" class="pill-title cyan">REPLAY</span>
+      <button id="tl-first" class="gbtn btn-sm icon-btn" title="Jump to t=0">⏮</button>
+      <button id="tl-prev" class="gbtn btn-sm icon-btn" title="Previous keyframe (←)">◀</button>
+      <input id="tl-slider" type="range" min="0" max="0" value="0" class="scrub-slider" />
+      <button id="tl-next" class="gbtn btn-sm icon-btn" title="Next keyframe (→)">▶</button>
+      <button id="tl-last" class="gbtn btn-sm icon-btn" title="Latest frame">⏭</button>
+      <span id="tl-stat" class="mono stat-tight"></span>
+      <button id="tl-resume" class="gbtn btn-sm btn-emerald hidden">▶ Resume Here</button>
+      <button id="tl-gif" class="gbtn btn-sm">GIF</button>
+      <button id="tl-mp4" class="gbtn btn-sm btn-cyan-tint">MP4</button>
+    </div>
+  </div>
+
+  <!-- Baked Watermark Badge -->
+  <div id="baked-watermark" class="glass glass-chip glass-violet hidden"></div>
+
+  <!-- Transient Toast Notification -->
+  <div id="toast" class="glass glass-pill toast hidden"></div>
+
+  <!-- Compact Bottom Floating Status Strip -->
+  <footer id="status-bar" class="glass glass-status">
+    <div class="bar-group">
+      <span id="st-phase" class="pill pill-emerald">• STAGING</span>
+      <span id="st-tool" class="pill pill-neutral">Interact (Q)</span>
+      <span id="st-gif" class="pill pill-rose hidden">• REC GIF</span>
+      <span id="st-cursor" class="mono dim"></span>
+    </div>
+    <div id="st-metrics" class="mono dim"></div>
+  </footer>
+
+  <!-- Scenario Browser Liquid Glass Modal -->
+  <div id="modal-scenarios" class="modal-backdrop hidden">
+    <div class="glass glass-modal modal-wide">
+      <div class="modal-head">
+        <div>
+          <h2>Scenario &amp; Astrophysics Library</h2>
+          <p class="dim">Select a calibrated continuum preset to stage and inspect in 2D or 3D.</p>
+        </div>
+        <button class="gbtn icon-btn modal-close" data-close="modal-scenarios">×</button>
+      </div>
+      <div class="modal-toolbar">
+        <div class="seg" id="scen-cats"></div>
+        <input id="scen-search" type="search" class="ginput" placeholder="Search presets..." />
+      </div>
+      <div id="scen-grid" class="scen-grid"></div>
+    </div>
+  </div>
+
+  <!-- Help & Controls Liquid Glass Modal -->
+  <div id="modal-help" class="modal-backdrop hidden">
+    <div class="glass glass-modal modal-med">
+      <div class="modal-head">
+        <div>
+          <h2>Controls &amp; Continuum Reference</h2>
+          <p class="dim">Rusted Space Simulation · Liquid Glass Studio</p>
+        </div>
+        <button class="gbtn icon-btn modal-close" data-close="modal-help">×</button>
+      </div>
+      <div class="help-cols">
+        <div class="help-sec">
+          <h3>Transport &amp; View</h3>
+          <div class="hk-row"><kbd>Space</kbd><span>Launch / Pause / Resume</span></div>
+          <div class="hk-row"><kbd>S</kbd><span>Single CFL substep</span></div>
+          <div class="hk-row"><kbd>R</kbd><span>Reset to staging / Exit replay</span></div>
+          <div class="hk-row"><kbd>F3</kbd><span>Toggle 2D / 3D volumetric mode</span></div>
+          <div class="hk-row"><kbd>F</kbd><span>Fit camera to active bodies</span></div>
+          <div class="hk-row"><kbd>Tab</kbd><span>Collapse / expand glass sidebar</span></div>
+          <div class="hk-row"><kbd>← / →</kbd><span>Step replay / baked frame</span></div>
+          <div class="hk-row"><kbd>1 – 8</kbd><span>Switch field visualization mode</span></div>
+          <div class="hk-row"><kbd>F12</kbd><span>Save lossless PNG capture</span></div>
+          <div class="hk-row"><kbd>Esc</kbd><span>Close modals / Cancel active bake</span></div>
+        </div>
+        <div class="help-sec">
+          <h3>Tools &amp; Mouse</h3>
+          <div class="hk-row"><kbd>Q B E L G X</kbd><span>Interact / Brush / Erase / Laser / Gravity / Blast</span></div>
+          <div class="hk-row"><kbd>[ / ]</kbd><span>Shrink / enlarge live tool radius</span></div>
+          <div class="hk-row"><kbd>D / Shift+D</kbd><span>Command-detonate all / near cursor</span></div>
+          <div class="hk-row"><kbd>I</kbd><span>Pin / unpin particle probe</span></div>
+          <div class="hk-row"><kbd>M</kbd><span>Ballistic Caliper &amp; RHAe ray</span></div>
+          <div class="hk-row"><kbd>Alt+Click</kbd><span>Pin Lagrangian Witness Gauge (2D)</span></div>
+          <div class="hk-row"><kbd>Right-Drag</kbd><span>Live-fire active projectile sling</span></div>
+          <div class="hk-row"><kbd>2D Drag</kbd><span>Move bodies, drag velocity arrows, pan</span></div>
+          <div class="hk-row"><kbd>3D Drag</kbd><span>Orbit (left), Pan (Shift/mid), Dolly (scroll)</span></div>
+          <div class="hk-row"><kbd>Ctrl+Z / Y</kbd><span>Undo / Redo scene or CAD stroke</span></div>
+        </div>
+      </div>
+      <div class="help-foot dim">
+        Solver units: cm, µs, g, Mbar (100 GPa), cm/µs (10 km/s). Uses Wendland C2 SPH with CSPM renormalization, Mie-Grüneisen / Tillotson / JWL equations of state, Johnson-Cook &amp; Drucker-Prager plasticity, and signed LDS self-gravity.
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

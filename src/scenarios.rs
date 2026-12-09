@@ -228,6 +228,7 @@ impl ProjectileShape {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
             ProjectileShape::CustomBlueprint => "🎨 Blueprint",
@@ -2761,10 +2762,10 @@ mod tests {
 
     #[test]
     fn app_icon_png_decodes_256x256_rgba() {
-        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/rssim.png"))
-            .expect("packaging/rssim.png must decode into eframe IconData");
-        assert_eq!((icon.width, icon.height), (256, 256));
-        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        let icon = tauri::image::Image::from_bytes(include_bytes!("../packaging/rssim.png"))
+            .expect("packaging/rssim.png must decode into Tauri RGBA Image");
+        assert_eq!((icon.width(), icon.height()), (256, 256));
+        assert_eq!(icon.rgba().len(), 256 * 256 * 4);
     }
 
     #[test]
