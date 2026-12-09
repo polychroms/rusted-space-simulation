@@ -255,7 +255,7 @@ fn wheel_zoom(state: State<'_, SharedState>, x: f32, y: f32, w: f32, h: f32, del
 
 fn print_help() {
     println!(
-        "Rusted Space Simulation (rssim) v1.1.0
+        "Rusted Space Simulation (rssim) v1.2.0
 2D & 3D Vulkan GPU Continuum Elasto-Plastic, Reactive Detonation & Planetary Hydrocode
 (Mie-Gruneisen + JWL EOS + CSPM Renormalization + Johnson-Cook Viscoplasticity + 2D/3D LDS Self-Gravity)
 
