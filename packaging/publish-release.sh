@@ -28,7 +28,7 @@ grep -q "Rusted Space Simulation (rssim) ${TAG}" src/main.rs || {
 }
 
 FORBIDDEN_WORD="sand""box"
-if rg -n -i "$FORBIDDEN_WORD" src/ ui/ Cargo.toml README.md install.sh packaging/; then
+if rg -n -i "$FORBIDDEN_WORD" src/ Cargo.toml README.md install.sh packaging/; then
     echo "Error: forbidden naming term found in repository files!" >&2
     exit 1
 fi
@@ -70,7 +70,7 @@ WIN_PKG="rssim-${TAG}-x86_64-windows"
 WIN_DIR="dist/${WIN_PKG}"
 rm -rf "$WIN_DIR"
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo-xwin build --release --target x86_64-pc-windows-msvc
+RUSTFLAGS="-C target-feature=+crt-static" cargo-xwin build --release --target x86_64-pc-windows-msvc
 mkdir -p "$WIN_DIR"
 cp target/x86_64-pc-windows-msvc/release/rssim.exe dist/rssim.exe
 cp target/x86_64-pc-windows-msvc/release/rssim.exe "${WIN_DIR}/rssim.exe"

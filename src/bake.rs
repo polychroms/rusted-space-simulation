@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::color::Color32;
+use eframe::egui::Color32;
 use glam::{Vec2, Vec3};
 
 use crate::materials::{MaterialCategory, MaterialId};
@@ -33,7 +33,6 @@ impl Mp4Resolution {
         Mp4Resolution::Viewport,
     ];
 
-    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Hd720 => "720p",

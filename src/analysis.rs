@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 
-use crate::color::Color32;
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2,
+};
 use glam::Vec2;
 
 use crate::materials::MaterialId;
 use crate::physics::{ContinuumWorld, WorldSnapshot};
 use crate::platform::{export_binary_asset, SystemTime, UNIX_EPOCH};
+use crate::render::{Camera2D, VisMode};
 
 // ============================================================================
 // 1. INSTANT TIMELINE SCRUBBER & KEYFRAME RING BUFFER
@@ -266,6 +269,155 @@ impl GaugeBank {
             }
         }
     }
+
+    pub fn draw_markers(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        cam: &Camera2D,
+        vp_w: f32,
+        vp_h: f32,
+        world: &ContinuumWorld,
+    ) {
+        for g in &self.gauges {
+            if g.particle_idx >= world.len() {
+                continue;
+            }
+            let s = cam.world_to_screen(world.pos[g.particle_idx], vp_w, vp_h);
+            let p = Pos2::new(rect.min.x + s.x, rect.min.y + s.y);
+            if !rect.contains(p) {
+                continue;
+            }
+            let r = 5.5;
+            let pts = vec![
+                Pos2::new(p.x, p.y - r),
+                Pos2::new(p.x + r, p.y),
+                Pos2::new(p.x, p.y + r),
+                Pos2::new(p.x - r, p.y),
+                Pos2::new(p.x, p.y - r),
+            ];
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.8_f32, g.color),
+            ));
+            painter.circle_filled(p, 1.8, Color32::WHITE);
+            painter.text(
+                Pos2::new(p.x + 7.0, p.y - 7.0),
+                Align2::LEFT_BOTTOM,
+                format!("G{}", g.id),
+                FontId::monospace(10.5),
+                g.color,
+            );
+        }
+    }
+
+    pub fn draw_oscilloscope(&mut self, painter: &egui::Painter, rect: Rect) {
+        if self.gauges.is_empty() {
+            return;
+        }
+        let w = 330.0;
+        let h = 132.0;
+        let panel = Rect::from_min_size(
+            Pos2::new(rect.min.x + 14.0, rect.min.y + 52.0),
+            EguiVec2::new(w, h),
+        );
+        crate::ui_theme::draw_hud_plate(
+            painter,
+            panel,
+            crate::ui_theme::BORDER_STRONG,
+            Some(crate::ui_theme::ACCENT_CYAN),
+        );
+
+        painter.text(
+            Pos2::new(panel.min.x + 10.0, panel.min.y + 6.0),
+            Align2::LEFT_TOP,
+            format!(
+                "WITNESS GAUGE OSCILLOSCOPE — {}",
+                self.channel.short_label()
+            ),
+            FontId::monospace(9.8),
+            crate::ui_theme::TEXT_PRIMARY,
+        );
+
+        let plot = Rect::from_min_max(
+            Pos2::new(panel.min.x + 10.0, panel.min.y + 23.0),
+            Pos2::new(panel.max.x - 8.0, panel.max.y - 22.0),
+        );
+        painter.rect_filled(plot, CornerRadius::same(2), crate::ui_theme::BG_INPUT);
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let gy = plot.min.y + frac * plot.height();
+            painter.line_segment(
+                [Pos2::new(plot.min.x, gy), Pos2::new(plot.max.x, gy)],
+                Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 46)),
+            );
+        }
+
+        let mut t_min = f32::INFINITY;
+        let mut t_max = 1.0f32;
+        let mut v_min = 0.0f32;
+        let mut v_max = 1.0f32;
+        for g in &self.gauges {
+            for s in &g.samples {
+                t_min = t_min.min(s.time_us);
+                t_max = t_max.max(s.time_us);
+                let val = s.value(self.channel);
+                v_min = v_min.min(val);
+                v_max = v_max.max(val);
+            }
+        }
+        if !t_min.is_finite() {
+            t_min = 0.0;
+        }
+        let dt_span = (t_max - t_min).max(0.5);
+        let dv_span = (v_max - v_min).max(0.2);
+
+        // Zero reference line if negative spall pressures exist
+        if v_min < -0.01 && v_max > 0.01 {
+            let y_zero = plot.max.y - ((0.0 - v_min) / dv_span) * plot.height();
+            painter.line_segment(
+                [Pos2::new(plot.min.x, y_zero), Pos2::new(plot.max.x, y_zero)],
+                Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 78)),
+            );
+        }
+
+        for g in &self.gauges {
+            if g.samples.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Pos2> = g
+                .samples
+                .iter()
+                .map(|s| {
+                    let tx = ((s.time_us - t_min) / dt_span).clamp(0.0, 1.0);
+                    let vy = ((s.value(self.channel) - v_min) / dv_span).clamp(0.0, 1.0);
+                    Pos2::new(
+                        plot.min.x + tx * plot.width(),
+                        plot.max.y - vy * plot.height(),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, g.color)));
+        }
+
+        // Legend row with live values
+        let mut lx = panel.min.x + 8.0;
+        for g in self.gauges.iter().take(4) {
+            let cur = g
+                .samples
+                .last()
+                .map(|s| s.value(self.channel))
+                .unwrap_or(0.0);
+            let txt = format!("G{}:{:+.1}", g.id, cur);
+            painter.text(
+                Pos2::new(lx, panel.max.y - 11.0),
+                Align2::LEFT_CENTER,
+                &txt,
+                FontId::monospace(9.5),
+                g.color,
+            );
+            lx += 76.0;
+        }
+    }
 }
 
 // ============================================================================
@@ -376,6 +528,257 @@ pub fn analyze_caliper_ray(world: &ContinuumWorld, a: Vec2, b: Vec2) -> CaliperR
         areal_density_kg_m2: areal_g_cm2 * 10.0,
         mass_rhae_mm: (areal_g_cm2 / rha_rho) * 10.0,
         ke_rhae_mm: ke_equiv_cm * 10.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_caliper_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    cam: &Camera2D,
+    vp_w: f32,
+    vp_h: f32,
+    a_w: Vec2,
+    b_w: Vec2,
+    rep: &CaliperReport,
+) {
+    let sa = cam.world_to_screen(a_w, vp_w, vp_h);
+    let sb = cam.world_to_screen(b_w, vp_w, vp_h);
+    let pa = Pos2::new(rect.min.x + sa.x, rect.min.y + sa.y);
+    let pb = Pos2::new(rect.min.x + sb.x, rect.min.y + sb.y);
+
+    let col = Color32::from_rgb(115, 245, 190);
+    painter.line_segment([pa, pb], Stroke::new(2.0_f32, col));
+
+    let seg = EguiVec2::new(pb.x - pa.x, pb.y - pa.y);
+    let len = seg.length();
+    if len > 2.0 {
+        let perp = EguiVec2::new(-seg.y / len, seg.x / len) * 6.5;
+        painter.line_segment([pa - perp, pa + perp], Stroke::new(2.0_f32, col));
+        painter.line_segment([pb - perp, pb + perp], Stroke::new(2.0_f32, col));
+    }
+    painter.circle_filled(pa, 3.2, Color32::WHITE);
+    painter.circle_filled(pb, 3.2, Color32::WHITE);
+
+    let text = format!(
+        "CALIPER: {:.2} cm ({:+.1}, {:+.1}) | ∠{:.1}° (Obliq {:.1}°)\nSolid LOS: {:5.1} mm  |  Areal: {:5.0} kg/m²\nMass RHAe: {:5.1} mm  |  KE RHAe: {:5.1} mm",
+        rep.span_cm,
+        rep.dx_cm,
+        rep.dy_cm,
+        rep.angle_deg,
+        rep.obliquity_deg,
+        rep.solid_chord_mm,
+        rep.areal_density_kg_m2,
+        rep.mass_rhae_mm,
+        rep.ke_rhae_mm,
+    );
+
+    let mid = Pos2::new(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y) - 34.0);
+    let card = Rect::from_center_size(
+        Pos2::new(
+            mid.x.clamp(rect.min.x + 174.0, rect.max.x - 174.0),
+            mid.y.clamp(rect.min.y + 44.0, rect.max.y - 44.0),
+        ),
+        EguiVec2::new(340.0, 54.0),
+    );
+    crate::ui_theme::draw_hud_plate(painter, card, crate::ui_theme::BORDER_STRONG, Some(col));
+    painter.text(
+        Pos2::new(card.min.x + 10.0, card.min.y + 6.0),
+        Align2::LEFT_TOP,
+        text,
+        FontId::monospace(10.0),
+        crate::ui_theme::TEXT_PRIMARY,
+    );
+}
+
+// ============================================================================
+// 4. QUANTITATIVE COLORBAR SCALE & FLOW VELOCITY VECTOR OVERLAY
+// ============================================================================
+
+pub fn draw_quantitative_colorbar(painter: &egui::Painter, rect: Rect, mode: VisMode) {
+    let (title, min_lbl, mid_lbl, max_lbl, stops): (
+        &str,
+        &str,
+        &str,
+        &str,
+        &[[u8; 3]; 5],
+    ) = match mode {
+        VisMode::MaterialThermal | VisMode::DamageAndPhase | VisMode::PenetrationXray => return,
+        VisMode::ShockPressure => (
+            "SHOCK / SPALL P",
+            "-3.2 GPa",
+            "0 GPa",
+            "+38+ GPa",
+            &[
+                [255, 36, 148],
+                [33, 41, 59],
+                [20, 148, 235],
+                [107, 250, 245],
+                [255, 250, 194],
+            ],
+        ),
+        VisMode::PlasticStrain => (
+            "PLASTIC STRAIN εp",
+            "0.00",
+            "0.16",
+            "0.65+",
+            &[
+                [20, 15, 56],
+                [122, 28, 110],
+                [230, 92, 41],
+                [252, 204, 56],
+                [255, 252, 224],
+            ],
+        ),
+        VisMode::VelocityField => (
+            "SPEED |v|",
+            "0.0 km/s",
+            "1.4 km/s",
+            "5.5+ km/s",
+            &[
+                [36, 46, 122],
+                [26, 173, 224],
+                [82, 235, 107],
+                [252, 184, 38],
+                [255, 56, 46],
+            ],
+        ),
+        VisMode::TemperatureFlir => (
+            "FLIR TEMP (K)",
+            "290 K",
+            "1100 K",
+            "3600+ K",
+            &[
+                [20, 15, 56],
+                [122, 28, 110],
+                [230, 92, 41],
+                [252, 204, 56],
+                [255, 252, 224],
+            ],
+        ),
+        VisMode::BondNetworkXray => (
+            "VON MISES σ_eq",
+            "0.0 GPa",
+            "0.65 GPa",
+            "2.6+ GPa",
+            &[
+                [36, 46, 122],
+                [26, 173, 224],
+                [82, 235, 107],
+                [252, 184, 38],
+                [255, 56, 46],
+            ],
+        ),
+    };
+
+    let w = 216.0;
+    let h = 48.0;
+    let box_r = Rect::from_min_size(
+        Pos2::new(rect.max.x - w - 14.0, rect.min.y + 12.0),
+        EguiVec2::new(w, h),
+    );
+    crate::ui_theme::draw_hud_plate(
+        painter,
+        box_r,
+        crate::ui_theme::BORDER_STRONG,
+        Some(crate::ui_theme::ACCENT_BLUE),
+    );
+    painter.text(
+        Pos2::new(box_r.center().x, box_r.min.y + 8.5),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::monospace(9.6),
+        crate::ui_theme::TEXT_PRIMARY,
+    );
+
+    let bar = Rect::from_min_max(
+        Pos2::new(box_r.min.x + 10.0, box_r.min.y + 17.0),
+        Pos2::new(box_r.max.x - 10.0, box_r.min.y + 27.0),
+    );
+    let segs = 32usize;
+    let sw = bar.width() / segs as f32;
+    for k in 0..segs {
+        let u = (k as f32 + 0.5) / segs as f32 * 4.0;
+        let idx = (u.floor() as usize).min(3);
+        let f = u - idx as f32;
+        let c0 = stops[idx];
+        let c1 = stops[idx + 1];
+        let col = Color32::from_rgb(
+            (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * f) as u8,
+            (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * f) as u8,
+            (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * f) as u8,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(bar.min.x + k as f32 * sw, bar.min.y),
+                Pos2::new(bar.min.x + (k + 1) as f32 * sw + 0.5, bar.max.y),
+            ),
+            CornerRadius::ZERO,
+            col,
+        );
+    }
+
+    let tc = Color32::from_rgb(175, 195, 220);
+    painter.text(
+        Pos2::new(bar.min.x, bar.max.y + 8.0),
+        Align2::LEFT_CENTER,
+        min_lbl,
+        FontId::monospace(9.2),
+        tc,
+    );
+    painter.text(
+        Pos2::new(bar.center().x, bar.max.y + 8.0),
+        Align2::CENTER_CENTER,
+        mid_lbl,
+        FontId::monospace(9.2),
+        tc,
+    );
+    painter.text(
+        Pos2::new(bar.max.x, bar.max.y + 8.0),
+        Align2::RIGHT_CENTER,
+        max_lbl,
+        FontId::monospace(9.2),
+        tc,
+    );
+}
+
+pub fn draw_velocity_vectors(
+    painter: &egui::Painter,
+    rect: Rect,
+    cam: &Camera2D,
+    vp_w: f32,
+    vp_h: f32,
+    world: &ContinuumWorld,
+) {
+    let n = world.len();
+    if n == 0 {
+        return;
+    }
+    let stride = (n / 420).max(1);
+    let mut i = 0usize;
+    while i < n {
+        let v = world.vel[i];
+        let speed_kms = v.length() * 10.0;
+        if speed_kms >= 0.18 {
+            let s0 = cam.world_to_screen(world.pos[i], vp_w, vp_h);
+            let p0 = Pos2::new(rect.min.x + s0.x, rect.min.y + s0.y);
+            if rect.contains(p0) {
+                let dir = v.normalize_or_zero();
+                let len_px = (5.0 + speed_kms * 4.2).clamp(6.0, 28.0);
+                let p1 = Pos2::new(p0.x + dir.x * len_px, p0.y - dir.y * len_px);
+                let col = if speed_kms > 3.5 {
+                    Color32::from_rgba_unmultiplied(255, 230, 110, 210)
+                } else {
+                    Color32::from_rgba_unmultiplied(110, 225, 255, 185)
+                };
+                painter.line_segment([p0, p1], Stroke::new(1.3_f32, col));
+                let wing = EguiVec2::new(-dir.y, -dir.x) * 2.6;
+                let back = Pos2::new(p1.x - dir.x * 3.8, p1.y + dir.y * 3.8);
+                painter.line_segment([p1, back + wing], Stroke::new(1.2_f32, col));
+                painter.line_segment([p1, back - wing], Stroke::new(1.2_f32, col));
+            }
+        }
+        i += stride;
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::color::Color32;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use glam::{Vec2, Vec3};
 
 use crate::materials::MaterialId;
@@ -944,6 +944,46 @@ pub fn pick_particle_3d(
         }
     }
     best.map(|(idx, _)| idx)
+}
+
+/// Draw crisp X / Y / Z 3D orientation triad in bottom-left viewport corner.
+pub fn draw_axis_triad_3d(painter: &egui::Painter, rect: Rect, cam: &Camera3D) {
+    let (_, right, up, forward) = cam.basis();
+    let center = Pos2::new(rect.min.x + 52.0, rect.max.y - 62.0);
+    painter.circle_filled(center, 29.0, crate::ui_theme::BG_HUD);
+    painter.circle_stroke(
+        center,
+        29.0,
+        Stroke::new(1.0_f32, crate::ui_theme::BORDER_STRONG),
+    );
+
+    let axes = [
+        (Vec3::X, "X", Color32::from_rgb(232, 92, 100)),
+        (Vec3::Y, "Y", Color32::from_rgb(52, 199, 138)),
+        (Vec3::Z, "Z", Color32::from_rgb(59, 152, 246)),
+    ];
+    let mut sorted: Vec<(f32, Vec2, &str, Color32)> = axes
+        .iter()
+        .map(|&(a, lbl, col)| {
+            let depth = a.dot(forward);
+            let scr = Vec2::new(a.dot(right), -a.dot(up));
+            (depth, scr, lbl, col)
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, scr, lbl, col) in sorted {
+        let end = Pos2::new(center.x + scr.x * 19.0, center.y + scr.y * 19.0);
+        painter.line_segment([center, end], Stroke::new(1.8_f32, col));
+        painter.text(
+            Pos2::new(center.x + scr.x * 24.5, center.y + scr.y * 24.5),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(9.2),
+            col,
+        );
+    }
+    painter.circle_filled(center, 2.2, crate::ui_theme::TEXT_SECONDARY);
 }
 
 #[cfg(test)]
